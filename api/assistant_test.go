@@ -1031,3 +1031,187 @@ func TestOKFStructuredMemoryAndSystem1System2Routing(t *testing.T) {
 		t.Fatalf("expected single call to reasoning model, got %v", hitPaths)
 	}
 }
+
+func TestReadOnlyMainAccountAndMCPServer(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dbPath := filepath.Join(t.TempDir(), "readonly_mcp_test.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	aStore, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+	mStore, err := NewMonitorStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewMonitorStore failed: %v", err)
+	}
+	hub := NewInboxHub()
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	svc := NewAssistantService(im, aStore, AssistantConfig{
+		AllowedPhones: []string{"919360406137"},
+		Location:      loc,
+	})
+	mon := NewMonitorService(mStore, hub, im, svc)
+	im.monitor = mon
+	svc.SetMonitor(mon)
+
+	im.EnsureReadOnlyInstance("Bhuvi", "ro-secret-key")
+	bhuviWM := im.GetInstance("Bhuvi")
+	if bhuviWM == nil || !bhuviWM.IsReadOnly() {
+		t.Fatalf("expected Bhuvi instance to be strictly read-only")
+	}
+	if _, err := bhuviWM.SendTextMessage("919360406137", "should fail"); err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("expected SendTextMessage on read-only Bhuvi to fail, got err=%v", err)
+	}
+	if got := svc.findConnectedInstance(); got != nil {
+		t.Fatalf("expected findConnectedInstance to skip read-only instance")
+	}
+
+	ctx := context.Background()
+	msg1 := InboxMessage{
+		InstanceName: "Bhuvi",
+		MessageID:    "wa-msg-101",
+		ChatJID:      "919876543210@s.whatsapp.net",
+		SenderJID:    "919876543210@s.whatsapp.net",
+		SenderPhone:  "919876543210",
+		SenderName:   "Priyal",
+		MessageType:  "text",
+		Body:         "Urgent: need the CybeRisk invoice today",
+		Timestamp:    time.Now().UTC(),
+	}
+	id1, inserted, err := mStore.SaveInboxMessage(ctx, msg1)
+	if err != nil || !inserted || id1 <= 0 {
+		t.Fatalf("SaveInboxMessage failed: id=%d inserted=%v err=%v", id1, inserted, err)
+	}
+	// Duplicate message_id is ignored safely.
+	_, dupInserted, err := mStore.SaveInboxMessage(ctx, msg1)
+	if err != nil || dupInserted {
+		t.Fatalf("expected duplicate message to be skipped, inserted=%v err=%v", dupInserted, err)
+	}
+
+	// Rule matching & smart urgent detection
+	ruleID, err := mStore.AddRule(ctx, MonitorRule{
+		InstanceName:    "Bhuvi",
+		RuleType:        "KEYWORD",
+		Pattern:         "invoice",
+		Action:          "ALERT_AND_REMIND",
+		RemindDelayMins: 20,
+	})
+	if err != nil || ruleID <= 0 {
+		t.Fatalf("AddRule failed: id=%d err=%v", ruleID, err)
+	}
+	matched, reason, delay := mon.matchAlertTrigger(ctx, msg1)
+	if !matched || !strings.Contains(reason, "invoice") || delay != 20 {
+		t.Fatalf("expected rule match with 20m delay, got matched=%v reason=%q delay=%d", matched, reason, delay)
+	}
+
+	// AuthMiddleware: read-only key can read inbox & status, CANNOT send or mutate rules.
+	r := gin.New()
+	apiGroup := r.Group("/api/v1")
+	apiGroup.Use(AuthMiddleware("admin-global-key", im))
+	apiGroup.GET("/instances/:name/status", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+	apiGroup.POST("/instances/:name/send/text", func(c *gin.Context) {
+		if wm := im.GetInstance(c.Param("name")); wm != nil && wm.IsReadOnly() {
+			c.JSON(http.StatusForbidden, gin.H{"error": "read-only"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+	apiGroup.GET("/inbox/messages", func(c *gin.Context) {
+		msgs, _ := mStore.ListInboxMessages(c.Request.Context(), InboxFilter{InstanceName: c.GetString("auth_readonly_instance"), Limit: 10})
+		c.JSON(http.StatusOK, gin.H{"data": msgs})
+	})
+	apiGroup.POST("/monitor/rules", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+
+	mcpSvc := &MCPService{
+		db:             im.db,
+		isSQLite:       im.isSQLite,
+		monitorStore:   mStore,
+		assistantStore: aStore,
+		hub:            hub,
+		im:             im,
+		assistant:      svc,
+		defaultInst:    "Bhuvi",
+	}
+	r.POST("/mcp", AuthMiddleware("admin-global-key", im), BuildHTTPMCPHandler(mcpSvc))
+
+	// 1. Read-only key GET /api/v1/inbox/messages -> 200
+	reqInbox := httptest.NewRequest(http.MethodGet, "/api/v1/inbox/messages", nil)
+	reqInbox.Header.Set("apikey", "ro-secret-key")
+	wInbox := httptest.NewRecorder()
+	r.ServeHTTP(wInbox, reqInbox)
+	if wInbox.Code != http.StatusOK || !strings.Contains(wInbox.Body.String(), "CybeRisk invoice") {
+		t.Fatalf("expected 200 with saved message, got code=%d body=%s", wInbox.Code, wInbox.Body.String())
+	}
+
+	// 2. Read-only key POST /api/v1/instances/Bhuvi/send/text -> 403
+	reqSendRO := httptest.NewRequest(http.MethodPost, "/api/v1/instances/Bhuvi/send/text", strings.NewReader(`{"phone":"919360406137","message":"hi"}`))
+	reqSendRO.Header.Set("apikey", "ro-secret-key")
+	wSendRO := httptest.NewRecorder()
+	r.ServeHTTP(wSendRO, reqSendRO)
+	if wSendRO.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for read-only key send attempt, got %d", wSendRO.Code)
+	}
+
+	// 3. Even global admin key POST /api/v1/instances/Bhuvi/send/text -> 403
+	reqSendAdmin := httptest.NewRequest(http.MethodPost, "/api/v1/instances/Bhuvi/send/text", strings.NewReader(`{"phone":"919360406137","message":"hi"}`))
+	reqSendAdmin.Header.Set("apikey", "admin-global-key")
+	wSendAdmin := httptest.NewRecorder()
+	r.ServeHTTP(wSendAdmin, reqSendAdmin)
+	if wSendAdmin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 even for admin key sending on read-only Bhuvi, got %d", wSendAdmin.Code)
+	}
+
+	// 4. Read-only key POST /api/v1/monitor/rules -> 403
+	reqRuleRO := httptest.NewRequest(http.MethodPost, "/api/v1/monitor/rules", strings.NewReader(`{}`))
+	reqRuleRO.Header.Set("apikey", "ro-secret-key")
+	wRuleRO := httptest.NewRecorder()
+	r.ServeHTTP(wRuleRO, reqRuleRO)
+	if wRuleRO.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for read-only key rule write, got %d", wRuleRO.Code)
+	}
+
+	// 5. MCP HTTP tool call: watch_realtime_messages receives real-time InboxHub publish!
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		msg2 := msg1
+		msg2.ID = 2
+		msg2.MessageID = "wa-msg-102"
+		msg2.Body = "Live realtime message!"
+		hub.Publish(msg2)
+	}()
+	watchBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"watch_realtime_messages","arguments":{"instance":"Bhuvi","timeout_seconds":2}}}`
+	reqWatch := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(watchBody))
+	reqWatch.Header.Set("apikey", "ro-secret-key")
+	wWatch := httptest.NewRecorder()
+	r.ServeHTTP(wWatch, reqWatch)
+	if wWatch.Code != http.StatusOK || !strings.Contains(wWatch.Body.String(), "Live realtime message!") {
+		t.Fatalf("expected real-time MCP watch result, got code=%d body=%s", wWatch.Code, wWatch.Body.String())
+	}
+
+	// 6. Read-only key cannot invoke send_wingman_alert via MCP, while admin key can create_wingman_reminder.
+	sendAlertBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_wingman_alert","arguments":{"message":"hi"}}}`
+	reqAlertRO := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(sendAlertBody))
+	reqAlertRO.Header.Set("apikey", "ro-secret-key")
+	wAlertRO := httptest.NewRecorder()
+	r.ServeHTTP(wAlertRO, reqAlertRO)
+	if !strings.Contains(wAlertRO.Body.String(), `"isError":true`) {
+		t.Fatalf("expected isError:true for read-only caller calling send_wingman_alert, got %s", wAlertRO.Body.String())
+	}
+
+	remBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_wingman_reminder","arguments":{"title":"Reply to Priyal","delay_minutes":10}}}`
+	reqRemAdmin := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(remBody))
+	reqRemAdmin.Header.Set("apikey", "admin-global-key")
+	wRemAdmin := httptest.NewRecorder()
+	r.ServeHTTP(wRemAdmin, reqRemAdmin)
+	if wRemAdmin.Code != http.StatusOK || !strings.Contains(wRemAdmin.Body.String(), "scheduled") {
+		t.Fatalf("expected create_wingman_reminder success, got code=%d body=%s", wRemAdmin.Code, wRemAdmin.Body.String())
+	}
+}

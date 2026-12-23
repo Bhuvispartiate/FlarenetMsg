@@ -59,6 +59,7 @@ type AIContextPayload struct {
 	MemoryIndex     []Note
 	RecentNotes     []Note
 	RecalledNotes   []Note
+	RecentInbox     []InboxMessage
 	SkillMarkdown   string
 	CustomPersona   string
 }
@@ -610,6 +611,7 @@ Scheduling & Task Capabilities:
 - Use "alter_item" to modify any existing schedule/reminder/task/note.
 - Use "delete_item" (or "cancel_reminder" / "delete_task" / "delete_note") to remove items by id or title_match.
 - Use "mute_item", "unmute_item", "mute_all", and "unmute_all" for mutes and Focus/DND mode.
+- Read-Only Main Account Monitor: you can see recent messages captured from the user's read-only Main Account ("Bhuvi") in <main_account_inbox> (never claim to send messages from Bhuvi; all alerts/reminders go through WingMan). You can also add/remove alert rules with "add_alert_rule" ("item_type": "KEYWORD|SENDER|GROUP|ALL_DM", "title_match": "pattern", "status": "ALERT|ALERT_AND_REMIND", "minutes": 15) and "delete_alert_rule" ("id").
 
 You MUST respond with valid JSON matching this schema:
 {
@@ -793,6 +795,25 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 			}
 		}
 		b.WriteString("</recalled_memory>\n\n")
+	}
+
+	if !p.OmitState && len(p.RecentInbox) > 0 {
+		b.WriteString("<main_account_inbox>\n")
+		for _, m := range p.RecentInbox {
+			who := m.SenderName
+			if who == "" {
+				who = m.SenderPhone
+			} else if m.SenderPhone != "" {
+				who = fmt.Sprintf("%s (+%s)", m.SenderName, m.SenderPhone)
+			}
+			scope := "DM"
+			if m.IsGroup {
+				scope = "Group"
+			}
+			fmt.Fprintf(&b, "  - inbox#%d [%s %s] %s (%s): %q\n",
+				m.ID, m.InstanceName, scope, who, m.Timestamp.In(loc).Format("01-02 15:04"), m.Body)
+		}
+		b.WriteString("</main_account_inbox>\n\n")
 	}
 
 	if !p.OmitState && strings.TrimSpace(p.SessionSummary) != "" {

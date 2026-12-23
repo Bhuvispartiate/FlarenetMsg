@@ -38,3 +38,13 @@ services:
         value: "../WINGMAN_SKILL.md"
       - key: ASSISTANT_SYSTEM_PROMPT
         value: "Your name is WingMan."
+      - key: READONLY_INSTANCES
+        value: "Bhuvi"
+      - key: READONLY_INSTANCE_NAME
+        value: "Bhuvi"
+      - key: READONLY_INSTANCE_API_KEY
+        sync: false
+      - key: MONITOR_ALERT_MODE
+        value: "smart"
+      - key: MONITOR_ALERT_KEYWORDS
+        value: "urgent,asap,invoice,payment,deadline,meeting,otp"

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -45,17 +46,36 @@ type WhatsAppManager struct {
 	connectedJID string
 	startTime    time.Time
 	isStarting   bool
+	readOnly     bool
 	im           *InstanceManager
 	apiKey       string
 }
 
+func (wm *WhatsAppManager) IsReadOnly() bool {
+	if wm == nil {
+		return false
+	}
+	wm.mu.RLock()
+	ro := wm.readOnly
+	wm.mu.RUnlock()
+	if ro {
+		return true
+	}
+	if wm.im != nil && wm.im.monitor != nil {
+		return wm.im.monitor.IsReadOnlyName(wm.instanceName)
+	}
+	return false
+}
+
 type InstanceManager struct {
-	instances map[string]*WhatsAppManager
-	mu        sync.RWMutex
-	db        *sql.DB
-	container *sqlstore.Container
-	assistant *AssistantService
-	isSQLite  bool
+	instances     map[string]*WhatsAppManager
+	mu            sync.RWMutex
+	db            *sql.DB
+	container     *sqlstore.Container
+	assistant     *AssistantService
+	monitor       *MonitorService
+	readOnlyNames map[string]bool
+	isSQLite      bool
 }
 
 func resolveDatabaseConfig(dbURL string) (driver string, dsn string, isSQLite bool) {
@@ -101,6 +121,7 @@ func NewInstanceManager(dbURL string) (*InstanceManager, error) {
 		name VARCHAR(255) PRIMARY KEY,
 		jid VARCHAR(255) NOT NULL,
 		api_key VARCHAR(255),
+		read_only BOOLEAN NOT NULL DEFAULT FALSE,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	)`)
 	if err != nil {
@@ -108,6 +129,9 @@ func NewInstanceManager(dbURL string) (*InstanceManager, error) {
 	}
 	if !isSQLite {
 		_, _ = db.Exec(`ALTER TABLE wa_instances ADD COLUMN IF NOT EXISTS api_key VARCHAR(255)`)
+		_, _ = db.Exec(`ALTER TABLE wa_instances ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT FALSE`)
+	} else {
+		_, _ = db.Exec(`ALTER TABLE wa_instances ADD COLUMN read_only BOOLEAN NOT NULL DEFAULT FALSE`)
 	}
 
 	logPK := "SERIAL PRIMARY KEY"
@@ -143,21 +167,30 @@ func NewInstanceManager(dbURL string) (*InstanceManager, error) {
 	}
 
 	return &InstanceManager{
-		instances: make(map[string]*WhatsAppManager),
-		db:        db,
-		container: container,
-		isSQLite:  isSQLite,
+		instances:     make(map[string]*WhatsAppManager),
+		db:            db,
+		container:     container,
+		readOnlyNames: parseReadOnlyInstanceSet(os.Getenv("READONLY_INSTANCES")),
+		isSQLite:      isSQLite,
 	}, nil
+}
+
+func (im *InstanceManager) isReadOnlyName(name string) bool {
+	if im != nil && im.readOnlyNames != nil {
+		return im.readOnlyNames[strings.ToLower(strings.TrimSpace(name))]
+	}
+	return strings.EqualFold(strings.TrimSpace(name), "Bhuvi")
 }
 
 func (im *InstanceManager) LoadInstances() error {
 	type savedInstance struct {
-		name   string
-		jid    string
-		apiKey string
+		name     string
+		jid      string
+		apiKey   string
+		readOnly bool
 	}
 
-	rows, err := im.db.Query("SELECT name, jid, api_key FROM wa_instances")
+	rows, err := im.db.Query("SELECT name, jid, api_key, COALESCE(read_only, FALSE) FROM wa_instances")
 	if err != nil {
 		return err
 	}
@@ -166,10 +199,11 @@ func (im *InstanceManager) LoadInstances() error {
 	for rows.Next() {
 		var name, jid string
 		var apiKey sql.NullString
-		if err := rows.Scan(&name, &jid, &apiKey); err != nil {
+		var ro bool
+		if err := rows.Scan(&name, &jid, &apiKey, &ro); err != nil {
 			continue
 		}
-		saved = append(saved, savedInstance{name: name, jid: jid, apiKey: apiKey.String})
+		saved = append(saved, savedInstance{name: name, jid: jid, apiKey: apiKey.String, readOnly: ro || im.isReadOnlyName(name)})
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -192,6 +226,7 @@ func (im *InstanceManager) LoadInstances() error {
 			instanceName: item.name,
 			status:       "DISCONNECTED",
 			startTime:    time.Now(),
+			readOnly:     item.readOnly,
 			im:           im,
 			apiKey:       item.apiKey,
 		}
@@ -210,6 +245,37 @@ func (im *InstanceManager) LoadInstances() error {
 	}
 
 	return nil
+}
+
+func (im *InstanceManager) EnsureReadOnlyInstance(name, apiKey string) {
+	name = strings.TrimSpace(name)
+	apiKey = strings.TrimSpace(apiKey)
+	if name == "" {
+		return
+	}
+	im.mu.Lock()
+	if im.readOnlyNames == nil {
+		im.readOnlyNames = make(map[string]bool)
+	}
+	im.readOnlyNames[strings.ToLower(name)] = true
+	existing, ok := im.instances[name]
+	if ok && existing != nil {
+		existing.mu.Lock()
+		existing.readOnly = true
+		if existing.apiKey == "" && apiKey != "" {
+			existing.apiKey = apiKey
+		}
+		existing.mu.Unlock()
+		im.mu.Unlock()
+		return
+	}
+	im.mu.Unlock()
+
+	if wm, err := im.CreateInstance(name, apiKey); err == nil && wm != nil {
+		wm.mu.Lock()
+		wm.readOnly = true
+		wm.mu.Unlock()
+	}
 }
 
 func (im *InstanceManager) GetInstance(name string) *WhatsAppManager {
@@ -231,6 +297,7 @@ func (im *InstanceManager) CreateInstance(name, apiKey string) (*WhatsAppManager
 		instanceName: name,
 		status:       "DISCONNECTED",
 		startTime:    time.Now(),
+		readOnly:     im.isReadOnlyName(name),
 		im:           im,
 		apiKey:       apiKey,
 	}
@@ -280,6 +347,7 @@ func (im *InstanceManager) GetAllStatuses() []map[string]interface{} {
 			"phone":     wm.connectedJID,
 			"uptime":    time.Since(wm.startTime).String(),
 			"api_key":   wm.apiKey,
+			"read_only": wm.readOnly,
 		})
 		wm.mu.RUnlock()
 	}
@@ -372,7 +440,7 @@ func (wm *WhatsAppManager) Start(forceNewPairing bool) error {
 					wm.currentRawQR = ""
 					if wm.client != nil && wm.client.Store.ID != nil {
 						wm.connectedJID = wm.client.Store.ID.String()
-						_, _ = wm.im.db.Exec("INSERT INTO wa_instances (name, jid, api_key) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET jid = EXCLUDED.jid, api_key = EXCLUDED.api_key", wm.instanceName, wm.connectedJID, wm.apiKey)
+						_, _ = wm.im.db.Exec("INSERT INTO wa_instances (name, jid, api_key, read_only) VALUES ($1, $2, $3, $4) ON CONFLICT (name) DO UPDATE SET jid = EXCLUDED.jid, api_key = EXCLUDED.api_key, read_only = EXCLUDED.read_only", wm.instanceName, wm.connectedJID, wm.apiKey, wm.readOnly)
 					}
 					wm.mu.Unlock()
 				}
@@ -392,7 +460,7 @@ func (wm *WhatsAppManager) eventHandler(evt interface{}) {
 			wm.connectedJID = wm.client.Store.ID.String()
 			wm.currentQR = ""
 			wm.currentRawQR = ""
-			_, _ = wm.im.db.Exec("INSERT INTO wa_instances (name, jid, api_key) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET jid = EXCLUDED.jid, api_key = EXCLUDED.api_key", wm.instanceName, wm.connectedJID, wm.apiKey)
+			_, _ = wm.im.db.Exec("INSERT INTO wa_instances (name, jid, api_key, read_only) VALUES ($1, $2, $3, $4) ON CONFLICT (name) DO UPDATE SET jid = EXCLUDED.jid, api_key = EXCLUDED.api_key, read_only = EXCLUDED.read_only", wm.instanceName, wm.connectedJID, wm.apiKey, wm.readOnly)
 		}
 		wm.mu.Unlock()
 
@@ -401,7 +469,7 @@ func (wm *WhatsAppManager) eventHandler(evt interface{}) {
 		wm.status = "CONNECTED"
 		if wm.client != nil && wm.client.Store.ID != nil {
 			wm.connectedJID = wm.client.Store.ID.String()
-			_, _ = wm.im.db.Exec("INSERT INTO wa_instances (name, jid, api_key) VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET jid = EXCLUDED.jid, api_key = EXCLUDED.api_key", wm.instanceName, wm.connectedJID, wm.apiKey)
+			_, _ = wm.im.db.Exec("INSERT INTO wa_instances (name, jid, api_key, read_only) VALUES ($1, $2, $3, $4) ON CONFLICT (name) DO UPDATE SET jid = EXCLUDED.jid, api_key = EXCLUDED.api_key, read_only = EXCLUDED.read_only", wm.instanceName, wm.connectedJID, wm.apiKey, wm.readOnly)
 		}
 		wm.currentQR = ""
 		wm.currentRawQR = ""
@@ -432,6 +500,12 @@ func (wm *WhatsAppManager) eventHandler(evt interface{}) {
 		fmt.Printf("[WA] Instance '%s' Logged Out: %v\n", wm.instanceName, v.Reason)
 
 	case *events.Message:
+		if wm.IsReadOnly() {
+			if wm.im != nil && wm.im.monitor != nil {
+				go wm.im.monitor.HandleReadOnlyMessage(wm, v)
+			}
+			return
+		}
 		if wm.im != nil && wm.im.assistant != nil {
 			go wm.im.assistant.HandleIncomingMessage(wm, v)
 		}
@@ -453,6 +527,9 @@ func (wm *WhatsAppManager) eventHandler(evt interface{}) {
 }
 
 func (wm *WhatsAppManager) SendTextMessage(phone string, message string) (string, error) {
+	if wm.IsReadOnly() {
+		return "", fmt.Errorf("instance '%s' is strictly read-only; outbound messaging is disabled", wm.instanceName)
+	}
 	wm.mu.RLock()
 	client := wm.client
 	wm.mu.RUnlock()
@@ -544,12 +621,44 @@ func AuthMiddleware(globalKey string, im *InstanceManager) gin.HandlerFunc {
 		if name != "" {
 			wm := im.GetInstance(name)
 			if wm != nil && wm.apiKey != "" && subtle.ConstantTimeCompare([]byte(token), []byte(wm.apiKey)) == 1 {
-				// Restrict instance keys to specific external endpoints
+				if wm.IsReadOnly() {
+					if c.Request.Method == http.MethodGet && strings.Contains(c.Request.URL.Path, "/status") {
+						c.Set("auth_readonly_instance", wm.instanceName)
+						c.Next()
+						return
+					}
+					c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "error": "Instance is strictly read-only"})
+					return
+				}
+				// Restrict standard instance keys to specific external endpoints
 				if strings.HasSuffix(c.Request.URL.Path, "/send/text") || strings.Contains(c.Request.URL.Path, "/status") {
 					c.Next()
 					return
 				}
 			}
+		}
+
+		// Read-only instance key access for /api/v1/inbox/*, GET /api/v1/monitor/rules, and read-only /mcp
+		im.mu.RLock()
+		var matchedReadOnly *WhatsAppManager
+		for _, wm := range im.instances {
+			if wm != nil && wm.IsReadOnly() && wm.apiKey != "" && subtle.ConstantTimeCompare([]byte(token), []byte(wm.apiKey)) == 1 {
+				matchedReadOnly = wm
+				break
+			}
+		}
+		im.mu.RUnlock()
+		if matchedReadOnly != nil {
+			path := c.Request.URL.Path
+			isReadRoute := (c.Request.Method == http.MethodGet && (strings.HasPrefix(path, "/api/v1/inbox/") || path == "/api/v1/monitor/rules")) ||
+				(c.Request.Method == http.MethodPost && path == "/mcp")
+			if isReadRoute {
+				c.Set("auth_readonly_instance", matchedReadOnly.instanceName)
+				c.Next()
+				return
+			}
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "error": "Read-only API key cannot access write or send endpoints"})
+			return
 		}
 
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Invalid API key"})
@@ -581,6 +690,7 @@ func buildHealthHandler(startTime time.Time, im *InstanceManager, assistant *Ass
 				"status":    st,
 				"connected": isConn,
 				"logged_in": loggedIn,
+				"read_only": wm.IsReadOnly(),
 			})
 		}
 		im.mu.RUnlock()
@@ -636,6 +746,11 @@ func buildHealthHandler(startTime time.Time, im *InstanceManager, assistant *Ass
 }
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "mcp" || os.Args[1] == "--mcp") {
+		RunStdioMCPServer()
+		return
+	}
+
 	serverStartTime := time.Now()
 	_ = godotenv.Load(".env")
 	_ = godotenv.Load("../.env")
@@ -673,6 +788,20 @@ func main() {
 	}
 	assistant := NewAssistantService(im, assistantStore, LoadAssistantConfigFromEnv())
 	im.assistant = assistant
+
+	monitorStore, err := NewMonitorStore(im.db, im.isSQLite)
+	if err != nil {
+		fmt.Printf("[FATAL] Failed to initialize Monitor Store: %v\n", err)
+		os.Exit(1)
+	}
+	inboxHub := NewInboxHub()
+	monitor := NewMonitorService(monitorStore, inboxHub, im, assistant)
+	im.monitor = monitor
+	assistant.SetMonitor(monitor)
+
+	if roName := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME")); roName != "" {
+		im.EnsureReadOnlyInstance(roName, os.Getenv("READONLY_INSTANCE_API_KEY"))
+	}
 
 	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
 	defer cancelScheduler()
@@ -873,6 +1002,10 @@ func main() {
 			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Instance not found"})
 			return
 		}
+		if wm.IsReadOnly() {
+			c.JSON(http.StatusForbidden, gin.H{"success": false, "error": fmt.Sprintf("Instance '%s' is strictly read-only; sending messages is blocked", name)})
+			return
+		}
 
 		var req SendTextReq
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -887,6 +1020,174 @@ func main() {
 		}
 		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"message_id": id}})
 	})
+
+	// Read-only Main Account Inbox & Real-time Streaming
+	inboxAPI := api.Group("/inbox")
+	inboxAPI.GET("/messages", func(c *gin.Context) {
+		inst := strings.TrimSpace(c.Query("instance"))
+		if roInst := c.GetString("auth_readonly_instance"); roInst != "" {
+			inst = roInst
+		} else if inst == "" {
+			inst = strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+			if inst == "" {
+				inst = "Bhuvi"
+			}
+		}
+		var sinceID int64
+		if raw := strings.TrimSpace(c.Query("since_id")); raw != "" {
+			_, _ = fmt.Sscanf(raw, "%d", &sinceID)
+		}
+		limit := 50
+		if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+			_, _ = fmt.Sscanf(raw, "%d", &limit)
+		}
+		msgs, err := monitorStore.ListInboxMessages(c.Request.Context(), InboxFilter{
+			InstanceName: inst,
+			Sender:       c.Query("sender"),
+			Query:        c.Query("q"),
+			SinceID:      sinceID,
+			DirectOnly:   c.Query("direct") == "1" || c.Query("direct") == "true",
+			GroupOnly:    c.Query("group") == "1" || c.Query("group") == "true",
+			Limit:        limit,
+		})
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if msgs == nil {
+			msgs = make([]InboxMessage, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": msgs})
+	})
+
+	inboxAPI.GET("/stats", func(c *gin.Context) {
+		inst := strings.TrimSpace(c.Query("instance"))
+		if roInst := c.GetString("auth_readonly_instance"); roInst != "" {
+			inst = roInst
+		}
+		stats, err := monitorStore.GetInboxStats(c.Request.Context(), inst)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": stats})
+	})
+
+	inboxAPI.GET("/stream", func(c *gin.Context) {
+		inst := strings.TrimSpace(c.Query("instance"))
+		if roInst := c.GetString("auth_readonly_instance"); roInst != "" {
+			inst = roInst
+		} else if inst == "" {
+			inst = strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+			if inst == "" {
+				inst = "Bhuvi"
+			}
+		}
+
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Flush()
+
+		ch, unsub := inboxHub.Subscribe(inst)
+		defer unsub()
+
+		keepalive := time.NewTicker(25 * time.Second)
+		defer keepalive.Stop()
+
+		_, _ = fmt.Fprintf(c.Writer, "event: ready\ndata: {\"instance\":%q}\n\n", inst)
+		c.Writer.Flush()
+
+		for {
+			select {
+			case <-c.Request.Context().Done():
+				return
+			case <-keepalive.C:
+				_, _ = fmt.Fprint(c.Writer, ": ping\n\n")
+				c.Writer.Flush()
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				payload, _ := json.Marshal(msg)
+				_, _ = fmt.Fprintf(c.Writer, "event: message\ndata: %s\n\n", payload)
+				c.Writer.Flush()
+			}
+		}
+	})
+
+	monAPI := api.Group("/monitor")
+	monAPI.GET("/rules", func(c *gin.Context) {
+		inst := strings.TrimSpace(c.Query("instance"))
+		if roInst := c.GetString("auth_readonly_instance"); roInst != "" {
+			inst = roInst
+		}
+		rules, err := monitorStore.ListRules(c.Request.Context(), inst)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if rules == nil {
+			rules = make([]MonitorRule, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": rules})
+	})
+
+	monAPI.POST("/rules", func(c *gin.Context) {
+		var req struct {
+			InstanceName    string `json:"instance_name"`
+			RuleType        string `json:"rule_type" binding:"required"`
+			Pattern         string `json:"pattern"`
+			Action          string `json:"action"`
+			RemindDelayMins int    `json:"remind_delay_mins"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		id, err := monitorStore.AddRule(c.Request.Context(), MonitorRule{
+			InstanceName:    req.InstanceName,
+			RuleType:        req.RuleType,
+			Pattern:         req.Pattern,
+			Action:          req.Action,
+			RemindDelayMins: req.RemindDelayMins,
+		})
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"id": id}})
+	})
+
+	monAPI.DELETE("/rules/:id", func(c *gin.Context) {
+		var id int64
+		if _, err := fmt.Sscanf(c.Param("id"), "%d", &id); err != nil || id <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "invalid rule id"})
+			return
+		}
+		if err := monitorStore.DeleteRule(c.Request.Context(), id); err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true})
+	})
+
+	// Embedded HTTP MCP endpoint (secured by AuthMiddleware)
+	mcpSvc := &MCPService{
+		db:             im.db,
+		isSQLite:       im.isSQLite,
+		dbURL:          dbURL,
+		monitorStore:   monitorStore,
+		assistantStore: assistantStore,
+		hub:            inboxHub,
+		im:             im,
+		assistant:      assistant,
+		defaultInst:    "Bhuvi",
+	}
+	if roName := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME")); roName != "" {
+		mcpSvc.defaultInst = roName
+	}
+	r.POST("/mcp", AuthMiddleware(globalKey, im), BuildHTTPMCPHandler(mcpSvc))
 
 
 	srv := &http.Server{Addr: ":" + port, Handler: r}

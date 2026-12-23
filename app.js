@@ -273,10 +273,11 @@ function populateDropdowns(instances) {
 
   if (sendMenu) {
     sendMenu.innerHTML = '';
-    if (instances.length === 0) {
-      sendMenu.innerHTML = '<div style="padding: 0.75rem 1rem; color: var(--text-3); font-size: 0.85rem; text-align:center;">No instances available</div>';
+    const sendableInstances = instances.filter(inst => !inst.read_only);
+    if (sendableInstances.length === 0) {
+      sendMenu.innerHTML = '<div style="padding: 0.75rem 1rem; color: var(--text-3); font-size: 0.85rem; text-align:center;">No send-enabled instances available</div>';
     } else {
-      instances.forEach(inst => {
+      sendableInstances.forEach(inst => {
         const isSelected = inst.name === currentVal;
         const opt = document.createElement('div');
         opt.className = `dropdown-option${isSelected ? ' selected' : ''}`;
@@ -299,10 +300,15 @@ function populateDropdowns(instances) {
       });
     }
 
-    if (!currentVal && instances.length > 0) {
-      selectSendInstance(instances[0].name);
+    if (!currentVal && sendableInstances.length > 0) {
+      selectSendInstance(sendableInstances[0].name);
     } else if (currentVal) {
-      selectSendInstance(currentVal);
+      const stillValid = sendableInstances.find(i => i.name === currentVal);
+      if (stillValid) {
+        selectSendInstance(currentVal);
+      } else if (sendableInstances.length > 0) {
+        selectSendInstance(sendableInstances[0].name);
+      }
     }
   }
 
@@ -360,19 +366,22 @@ function buildInstanceCard(inst) {
       <div class="instance-details">
         <div class="instance-title">${escHtml(inst.name)}</div>
         <div style="font-size: 0.8rem; color: #a1a1aa; margin-top: 4px;">API Key: <span style="font-family: monospace; user-select: all; background: #222; padding: 2px 4px; border-radius: 4px;">${escHtml(inst.api_key || 'Not Set')}</span></div>
-        <div style="margin-top: 6px;">
+        <div style="margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap;">
           <span class="status-tag ${isLinked ? 'linked' : 'unlinked'}">
             <span class="status-tag-dot"></span>
             ${isLinked ? 'Connected' : 'Disconnected'}
           </span>
+          ${inst.read_only ? '<span class="status-tag unlinked" style="border-color: rgba(234,179,8,0.45); color: #facc15;">Read-Only</span>' : ''}
         </div>
       </div>
     </div>
     <div class="instance-card-actions">
-      <button class="btn-card-action" onclick="quickSendFromCard('${escHtml(inst.name)}')">
+      ${inst.read_only
+        ? `<span style="font-size: 0.78rem; color: var(--text-3);">Inbound monitor only (sending disabled)</span>`
+        : `<button class="btn-card-action" onclick="quickSendFromCard('${escHtml(inst.name)}')">
         <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
         Send Message
-      </button>
+      </button>`}
       <button class="btn-card-delete" title="Delete Instance" onclick="deleteInstance('${escHtml(inst.name)}')">
         <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
       </button>

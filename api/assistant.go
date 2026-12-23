@@ -133,10 +133,11 @@ type messageBatch struct {
 }
 
 type AssistantService struct {
-	cfg   AssistantConfig
-	store *AssistantStore
-	ai    *AIClient
-	im    *InstanceManager
+	cfg     AssistantConfig
+	store   *AssistantStore
+	ai      *AIClient
+	im      *InstanceManager
+	monitor *MonitorService
 
 	mu      sync.Mutex
 	batches map[string]*messageBatch
@@ -144,6 +145,10 @@ type AssistantService struct {
 	skillMu      sync.RWMutex
 	skillModTime time.Time
 	skillContent string
+}
+
+func (a *AssistantService) SetMonitor(m *MonitorService) {
+	a.monitor = m
 }
 
 func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg AssistantConfig) *AssistantService {
@@ -304,6 +309,9 @@ func (a *AssistantService) resolveSenderPhone(wm *WhatsAppManager, info types.Me
 
 func (a *AssistantService) HandleIncomingMessage(wm *WhatsAppManager, evt *events.Message) {
 	if a == nil || evt == nil || wm == nil {
+		return
+	}
+	if wm.IsReadOnly() {
 		return
 	}
 	if !a.isInstanceAllowed(wm.instanceName) {
@@ -469,6 +477,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	var recalledNotes []Note
 	var recalledHistory []ChatMessage
 	var memoryIndex []Note
+	var recentInbox []InboxMessage
 	var sessionSummary string
 	if !omitState {
 		excludeIDs := make(map[int64]bool, len(notes))
@@ -481,6 +490,9 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		}
 		memoryIndex, _ = a.store.ListMemoryIndex(ctx, phone, 60)
 		sessionSummary, _ = a.store.GetSessionSummary(ctx, phone)
+		if a.monitor != nil && a.monitor.store != nil {
+			recentInbox, _ = a.monitor.store.ListInboxMessages(ctx, InboxFilter{Limit: 12})
+		}
 	}
 
 	payload := AIContextPayload{
@@ -497,6 +509,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		MemoryIndex:     memoryIndex,
 		RecentNotes:     notes,
 		RecalledNotes:   recalledNotes,
+		RecentInbox:     recentInbox,
 		SkillMarkdown:   a.loadSkillMarkdown(),
 		CustomPersona:   a.cfg.SystemPersona,
 	}
@@ -1042,6 +1055,26 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 					receipts = append(receipts, fmt.Sprintf("✓ _Removed note #%d_", noteID))
 				}
 			}
+
+		case "add_alert_rule":
+			if a.monitor != nil && a.monitor.store != nil {
+				if id, err := a.monitor.store.AddRule(ctx, MonitorRule{
+					InstanceName:    "Bhuvi",
+					RuleType:        act.ItemType,
+					Pattern:         act.TitleMatch,
+					Action:          act.Status,
+					RemindDelayMins: act.Minutes,
+				}); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Monitor alert rule #%d added_", id))
+				}
+			}
+
+		case "delete_alert_rule":
+			if a.monitor != nil && a.monitor.store != nil && act.ID > 0 {
+				if err := a.monitor.store.DeleteRule(ctx, act.ID); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Deleted monitor alert rule #%d_", act.ID))
+				}
+			}
 		}
 	}
 	return receipts
@@ -1072,7 +1105,7 @@ func parseFlexibleTime(raw string, loc *time.Location) (time.Time, error) {
 func (a *AssistantService) findConnectedInstance() *WhatsAppManager {
 	if a.cfg.InstanceName != "" {
 		wm := a.im.GetInstance(a.cfg.InstanceName)
-		if wm != nil && wm.client != nil && wm.client.IsConnected() {
+		if wm != nil && !wm.IsReadOnly() && wm.client != nil && wm.client.IsConnected() {
 			return wm
 		}
 		return nil
@@ -1081,7 +1114,7 @@ func (a *AssistantService) findConnectedInstance() *WhatsAppManager {
 	a.im.mu.RLock()
 	defer a.im.mu.RUnlock()
 	for _, wm := range a.im.instances {
-		if wm != nil && wm.client != nil && wm.client.IsConnected() {
+		if wm != nil && !wm.IsReadOnly() && wm.client != nil && wm.client.IsConnected() {
 			return wm
 		}
 	}
