@@ -458,6 +458,14 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	defer cancel()
 
 	nowLocal := time.Now().In(a.cfg.Location)
+	if reply, handled := a.tryHandlePendingSendApproval(ctx, wm, phone, userText); handled {
+		fmt.Printf("[AI] Handled pending outbound approval for %s\n", phone)
+		if _, err := wm.SendTextMessage(phone, reply); err != nil {
+			fmt.Printf("[AI] Failed to send approval confirmation to %s: %v\n", phone, err)
+		}
+		return
+	}
+
 	if reply, handled := a.tryZeroCostNaturalAction(ctx, phone, userText, nowLocal); handled {
 		fmt.Printf("[AI] Zero-quota fast reply for %s\n", phone)
 		if _, err := wm.SendTextMessage(phone, reply); err != nil {
@@ -508,7 +516,9 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	var recalledNotes []Note
 	var recalledHistory []ChatMessage
 	var memoryIndex []Note
+	var chatDirectory []ChatLabel
 	var recentInbox []InboxMessage
+	var pendingSends []PendingSend
 	var sessionSummary string
 	if !omitState {
 		excludeIDs := make(map[int64]bool, len(notes))
@@ -522,7 +532,40 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		memoryIndex, _ = a.store.ListMemoryIndex(ctx, phone, 60)
 		sessionSummary, _ = a.store.GetSessionSummary(ctx, phone)
 		if a.monitor != nil && a.monitor.store != nil {
-			recentInbox, _ = a.monitor.store.ListInboxMessages(ctx, InboxFilter{Limit: 12})
+			mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+			if mainInst == "" {
+				mainInst = "Bhuvi"
+			}
+			chatDirectory, _ = a.monitor.store.ListChatLabels(ctx, mainInst, "", 40)
+			pendingSends, _ = a.monitor.store.ListPendingSends(ctx, phone)
+
+			// Pull full conversation if user names a specific chat/group/contact, plus keyword-matched messages.
+			seenInbox := make(map[int64]bool)
+			addInbox := func(items []InboxMessage) {
+				for _, m := range items {
+					if !seenInbox[m.ID] {
+						seenInbox[m.ID] = true
+						recentInbox = append(recentInbox, m)
+					}
+				}
+			}
+			lowerText := strings.ToLower(userText)
+			for _, ch := range chatDirectory {
+				name := strings.ToLower(strings.TrimSpace(ch.ChatName))
+				if name != "" && len(name) >= 3 && strings.Contains(lowerText, name) {
+					if thread, _, err := a.monitor.store.GetChatConversation(ctx, mainInst, ch.ChatJID, 25); err == nil {
+						addInbox(thread)
+					}
+				}
+			}
+			if searched, err := a.monitor.store.SearchRelevantInboxMessages(ctx, mainInst, userText, 18); err == nil {
+				addInbox(searched)
+			}
+			if len(recentInbox) < 10 {
+				if latest, err := a.monitor.store.ListInboxMessages(ctx, InboxFilter{InstanceName: mainInst, Limit: 12}); err == nil {
+					addInbox(latest)
+				}
+			}
 		}
 	}
 
@@ -540,7 +583,9 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		MemoryIndex:     memoryIndex,
 		RecentNotes:     notes,
 		RecalledNotes:   recalledNotes,
+		ChatDirectory:   chatDirectory,
 		RecentInbox:     recentInbox,
+		PendingSends:    pendingSends,
 		SkillMarkdown:   a.loadSkillMarkdown(),
 		CustomPersona:   a.cfg.SystemPersona,
 	}
@@ -1106,6 +1151,100 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 					receipts = append(receipts, fmt.Sprintf("✓ _Deleted monitor alert rule #%d_", act.ID))
 				}
 			}
+
+		case "set_chat_label":
+			if a.monitor != nil && a.monitor.store != nil {
+				mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+				if mainInst == "" {
+					mainInst = "Bhuvi"
+				}
+				query := strings.TrimSpace(act.TitleMatch)
+				if query == "" {
+					query = strings.TrimSpace(act.Title)
+				}
+				chat, _ := a.monitor.store.FindMatchingChat(ctx, mainInst, query)
+				chatJID := ""
+				chatName := query
+				chatType := ""
+				if chat != nil {
+					chatJID = chat.ChatJID
+					chatName = chat.ChatName
+					chatType = chat.ChatType
+				} else if strings.Contains(query, "@") {
+					chatJID = query
+				}
+				if chatJID != "" {
+					label := strings.TrimSpace(act.ItemType)
+					if label == "" {
+						label = strings.TrimSpace(act.NoteType)
+					}
+					prio := strings.TrimSpace(act.Priority)
+					if prio == "" {
+						prio = strings.TrimSpace(act.Status)
+					}
+					if err := a.monitor.store.SetChatLabel(ctx, ChatLabel{
+						InstanceName: mainInst,
+						ChatJID:      chatJID,
+						ChatName:     chatName,
+						ChatType:     chatType,
+						Label:        label,
+						Priority:     prio,
+						Tags:         act.Tags,
+						Summary:      act.Content,
+						AutoLabeled:  false,
+					}); err == nil {
+						receipts = append(receipts, fmt.Sprintf("🏷️ _Labeled *%s* as *%s* (%s)_", chatName, label, normalizeChatPriority(prio)))
+					}
+				}
+			}
+
+		case "auto_label_chats":
+			if a.monitor != nil {
+				mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+				if mainInst == "" {
+					mainInst = "Bhuvi"
+				}
+				labeled, err := a.monitor.AutoLabelChats(ctx, mainInst, act.TitleMatch, 10)
+				if err == nil && len(labeled) > 0 {
+					for _, l := range labeled {
+						name := l.ChatName
+						if name == "" {
+							name = l.ChatJID
+						}
+						receipts = append(receipts, fmt.Sprintf("🏷️ _%s → *%s* (%s)_", name, l.Label, l.Priority))
+					}
+				}
+			}
+
+		case "propose_outbound_message":
+			if a.monitor != nil && a.monitor.store != nil && strings.TrimSpace(act.Content) != "" {
+				mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+				if mainInst == "" {
+					mainInst = "Bhuvi"
+				}
+				candidate := strings.TrimSpace(act.Phone)
+				if candidate == "" {
+					candidate = strings.TrimSpace(act.TitleMatch)
+				}
+				if candidate == "" {
+					candidate = strings.TrimSpace(act.Target)
+				}
+				target, resolvedLabel := a.monitor.store.ResolveRecipientTarget(ctx, mainInst, candidate)
+				if target == "" && candidate != "" && strings.Contains(candidate, "@") {
+					target = candidate
+				}
+				disp := strings.TrimSpace(act.Title)
+				if disp == "" {
+					disp = resolvedLabel
+				}
+				if target != "" {
+					if ps, err := a.monitor.store.CreatePendingSend(ctx, phone, target, disp, act.Content, act.Reason); err == nil {
+						receipts = append(receipts, fmt.Sprintf("📤 _Approval required (*#send-%d*) → *%s* (%s): reply *approve #%d* to send via WingMan, or *reject #%d* to cancel._", ps.ID, ps.RecipientLabel, ps.Target, ps.ID, ps.ID))
+					}
+				} else {
+					receipts = append(receipts, "⚠️ _Could not resolve recipient phone/JID — ask for the number first._")
+				}
+			}
 		}
 	}
 	return receipts
@@ -1462,6 +1601,73 @@ func isCasualSocialMessage(text string) bool {
 		"good evening": true, "good night": true,
 	}
 	return casualPhrases[cleaned] || casualPhrases[collapsed]
+}
+
+var (
+	reApproveSend = regexp.MustCompile(`^(?:approve(?:\s+send)?|yes\s+send|confirm(?:\s+send)?|send\s+it)(?:\s+#?(?:send-?)?(\d+))?$`)
+	reApproveID   = regexp.MustCompile(`^send\s+#?(?:send-?)?(\d+)$`)
+	reRejectSend  = regexp.MustCompile(`^(?:reject(?:\s+send)?|decline(?:\s+send)?|cancel\s+send|don'?t\s+send|no\s+send)(?:\s+#?(?:send-?)?(\d+))?$`)
+	reRejectID    = regexp.MustCompile(`^(?:reject|cancel)\s+#?(?:send-?)?(\d+)$`)
+)
+
+// tryHandlePendingSendApproval deterministically enforces mandatory user approval before
+// WingMan ever dispatches a proposed message to a third party or group.
+func (a *AssistantService) tryHandlePendingSendApproval(ctx context.Context, wm *WhatsAppManager, phone, text string) (string, bool) {
+	if a == nil || a.monitor == nil || a.monitor.store == nil {
+		return "", false
+	}
+	cleaned := strings.TrimSpace(strings.ToLower(text))
+	cleaned = strings.TrimRight(cleaned, ".!?,")
+
+	var id int64
+	isApprove := false
+	isReject := false
+
+	if m := reApproveSend.FindStringSubmatch(cleaned); len(m) >= 1 {
+		isApprove = true
+		if len(m) >= 2 && m[1] != "" {
+			id, _ = strconv.ParseInt(m[1], 10, 64)
+		}
+	} else if m := reApproveID.FindStringSubmatch(cleaned); len(m) == 2 {
+		isApprove = true
+		id, _ = strconv.ParseInt(m[1], 10, 64)
+	} else if m := reRejectSend.FindStringSubmatch(cleaned); len(m) >= 1 {
+		isReject = true
+		if len(m) >= 2 && m[1] != "" {
+			id, _ = strconv.ParseInt(m[1], 10, 64)
+		}
+	} else if m := reRejectID.FindStringSubmatch(cleaned); len(m) == 2 {
+		isReject = true
+		id, _ = strconv.ParseInt(m[1], 10, 64)
+	}
+
+	if !isApprove && !isReject {
+		return "", false
+	}
+
+	ps, err := a.monitor.store.GetPendingSendByID(ctx, phone, id)
+	if err != nil {
+		return "⚠️ Could not check pending approvals right now.", true
+	}
+	if ps == nil {
+		return "", false
+	}
+
+	if isReject {
+		_ = a.monitor.store.ResolvePendingSend(ctx, ps.ID, "REJECTED", "")
+		return fmt.Sprintf("✕ Cancelled pending message *#send-%d* to *%s*.", ps.ID, ps.RecipientLabel), true
+	}
+
+	wingmanWM := a.findConnectedInstance()
+	if wingmanWM == nil || wingmanWM.IsReadOnly() {
+		return "⚠️ WingMan sender instance is not connected right now (read-only instances are blocked).", true
+	}
+	msgID, err := wingmanWM.SendTextMessage(ps.Target, ps.Message)
+	if err != nil {
+		return fmt.Sprintf("⚠️ Failed to send *#send-%d*: %v", ps.ID, err), true
+	}
+	_ = a.monitor.store.ResolvePendingSend(ctx, ps.ID, "SENT", msgID)
+	return fmt.Sprintf("✓ Sent via *WingMan* to *%s* (%s) — *#send-%d*.", ps.RecipientLabel, ps.Target, ps.ID), true
 }
 
 // requiresDeepReasoning acts as a fast local System-1 router:

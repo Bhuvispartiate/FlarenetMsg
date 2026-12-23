@@ -316,10 +316,77 @@ func (s *MCPService) toolDefinitions(readOnlyCaller bool) []map[string]interface
 				},
 			},
 		},
+		{
+			"name":        "get_chat_conversation",
+			"description": "Read the stored conversation thread and label metadata for any Main Account contact or group by name, phone, or JID.",
+			"inputSchema": map[string]interface{}{
+				"type":     "object",
+				"required": []string{"chat"},
+				"properties": map[string]interface{}{
+					"chat":     map[string]interface{}{"type": "string", "description": "Contact name, group name, phone, or JID"},
+					"instance": map[string]interface{}{"type": "string"},
+					"limit":    map[string]interface{}{"type": "integer", "description": "Max messages (default 30, max 150)"},
+				},
+			},
+		},
+		{
+			"name":        "list_chat_labels",
+			"description": "List Main Account chats and groups with their labels, priority, tags, and conversation summaries.",
+			"inputSchema": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"instance": map[string]interface{}{"type": "string"},
+					"label":    map[string]interface{}{"type": "string", "description": "Optional label filter (e.g. Client, Team)"},
+					"limit":    map[string]interface{}{"type": "integer"},
+				},
+			},
+		},
 	}
 
 	if !readOnlyCaller {
 		tools = append(tools,
+			map[string]interface{}{
+				"name":        "set_chat_label",
+				"description": "Manually label or categorize a Main Account chat or group.",
+				"inputSchema": map[string]interface{}{
+					"type":     "object",
+					"required": []string{"chat", "label"},
+					"properties": map[string]interface{}{
+						"chat":     map[string]interface{}{"type": "string", "description": "Chat name, phone, or JID"},
+						"label":    map[string]interface{}{"type": "string", "description": "Category label (Client, Partner, Team, Project, Personal, etc.)"},
+						"priority": map[string]interface{}{"type": "string", "enum": []string{"HIGH", "MEDIUM", "LOW"}},
+						"tags":     map[string]interface{}{"type": "string"},
+						"summary":  map[string]interface{}{"type": "string"},
+						"instance": map[string]interface{}{"type": "string"},
+					},
+				},
+			},
+			map[string]interface{}{
+				"name":        "auto_label_chats",
+				"description": "Automatically classify and label Main Account chats and groups based on their previous conversation history.",
+				"inputSchema": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"chat":     map[string]interface{}{"type": "string", "description": "Optional specific chat name/JID (omit to label all unlabeled chats)"},
+						"instance": map[string]interface{}{"type": "string"},
+						"limit":    map[string]interface{}{"type": "integer"},
+					},
+				},
+			},
+			map[string]interface{}{
+				"name":        "propose_wingman_message",
+				"description": "Queue an outbound WhatsApp message from WingMan to any contact/phone/group with MANDATORY user approval on WhatsApp before sending.",
+				"inputSchema": map[string]interface{}{
+					"type":     "object",
+					"required": []string{"recipient", "message"},
+					"properties": map[string]interface{}{
+						"recipient": map[string]interface{}{"type": "string", "description": "Phone number, JID, or Main Account contact/group name"},
+						"message":   map[string]interface{}{"type": "string"},
+						"reason":    map[string]interface{}{"type": "string"},
+						"instance":  map[string]interface{}{"type": "string"},
+					},
+				},
+			},
 			map[string]interface{}{
 				"name":        "add_alert_rule",
 				"description": "Add a real-time alert or auto-reminder rule in Neon so matching messages on Bhuvi trigger an instant alert via WingMan.",
@@ -559,6 +626,117 @@ func (s *MCPService) executeTool(ctx context.Context, name string, args map[stri
 		}
 		return toJSONText(rules), false
 
+	case "get_chat_conversation":
+		chatQuery := argString(args, "chat")
+		if chatQuery == "" {
+			return "chat is required", true
+		}
+		limit := int(argInt64(args, "limit"))
+		if limit <= 0 {
+			limit = 30
+		}
+		msgs, lbl, err := s.monitorStore.GetChatConversation(ctx, inst, chatQuery, limit)
+		if err != nil {
+			return err.Error(), true
+		}
+		return toJSONText(map[string]interface{}{"chat": lbl, "messages": msgs}), false
+
+	case "list_chat_labels":
+		limit := int(argInt64(args, "limit"))
+		if limit <= 0 {
+			limit = 50
+		}
+		chats, err := s.monitorStore.ListChatLabels(ctx, inst, argString(args, "label"), limit)
+		if err != nil {
+			return err.Error(), true
+		}
+		return toJSONText(chats), false
+
+	case "set_chat_label":
+		if readOnlyCaller {
+			return "forbidden: read-only API key cannot modify chat labels", true
+		}
+		chatQuery := argString(args, "chat")
+		label := argString(args, "label")
+		if chatQuery == "" || label == "" {
+			return "chat and label are required", true
+		}
+		found, _ := s.monitorStore.FindMatchingChat(ctx, inst, chatQuery)
+		chatJID := ""
+		chatName := chatQuery
+		chatType := ""
+		if found != nil {
+			chatJID = found.ChatJID
+			chatName = found.ChatName
+			chatType = found.ChatType
+		} else if strings.Contains(chatQuery, "@") {
+			chatJID = chatQuery
+		}
+		if chatJID == "" {
+			return "matching chat not found", true
+		}
+		if err := s.monitorStore.SetChatLabel(ctx, ChatLabel{
+			InstanceName: inst,
+			ChatJID:      chatJID,
+			ChatName:     chatName,
+			ChatType:     chatType,
+			Label:        label,
+			Priority:     argString(args, "priority"),
+			Tags:         argString(args, "tags"),
+			Summary:      argString(args, "summary"),
+			AutoLabeled:  false,
+		}); err != nil {
+			return err.Error(), true
+		}
+		return toJSONText(map[string]interface{}{"chat_jid": chatJID, "label": label, "status": "updated"}), false
+
+	case "auto_label_chats":
+		if readOnlyCaller {
+			return "forbidden: read-only API key cannot auto-label chats", true
+		}
+		if s.im == nil || s.im.monitor == nil {
+			return "auto_label_chats requires live monitor service (use HTTP /mcp endpoint)", true
+		}
+		labeled, err := s.im.monitor.AutoLabelChats(ctx, inst, argString(args, "chat"), int(argInt64(args, "limit")))
+		if err != nil {
+			return err.Error(), true
+		}
+		return toJSONText(labeled), false
+
+	case "propose_wingman_message":
+		if readOnlyCaller {
+			return "forbidden: read-only API key cannot queue outbound messages", true
+		}
+		recipient := argString(args, "recipient")
+		message := argString(args, "message")
+		if recipient == "" || message == "" {
+			return "recipient and message are required", true
+		}
+		target, label := s.monitorStore.ResolveRecipientTarget(ctx, inst, recipient)
+		if target == "" {
+			return "could not resolve recipient phone or JID", true
+		}
+		owner := ""
+		if s.assistant != nil && len(s.assistant.cfg.AllowedPhones) > 0 {
+			owner = s.assistant.cfg.AllowedPhones[0]
+		} else {
+			owner = normalizePhone(strings.Split(os.Getenv("ALLOWED_SENDER_PHONES"), ",")[0])
+		}
+		if owner == "" {
+			return "no ALLOWED_SENDER_PHONES owner configured for approval", true
+		}
+		ps, err := s.monitorStore.CreatePendingSend(ctx, owner, target, label, message, argString(args, "reason"))
+		if err != nil {
+			return err.Error(), true
+		}
+		if s.assistant != nil {
+			if wm := s.assistant.findConnectedInstance(); wm != nil && !wm.IsReadOnly() {
+				prompt := fmt.Sprintf("📤 *Approval Required (#send-%d)*\nTo: *%s* (%s)\nMessage:\n%s\n\nReply *approve #%d* to send via WingMan, or *reject #%d* to cancel.", ps.ID, ps.RecipientLabel, ps.Target, ps.Message, ps.ID, ps.ID)
+				_, _ = wm.SendTextMessage(owner, prompt)
+			}
+		}
+		return toJSONText(ps), false
+
 	case "add_alert_rule":
 		if readOnlyCaller {
 			return "forbidden: read-only API key cannot modify alert rules", true
@@ -598,6 +776,10 @@ func (s *MCPService) executeTool(ctx context.Context, name string, args map[stri
 		if s.assistant != nil {
 			if phone == "" && len(s.assistant.cfg.AllowedPhones) > 0 {
 				phone = s.assistant.cfg.AllowedPhones[0]
+			} else if phone != "" {
+				if _, ok := s.assistant.cfg.AllowedSet[normalizePhone(phone)]; !ok {
+					return "send_wingman_alert only sends to owner ALLOWED_SENDER_PHONES; use propose_wingman_message for third-party recipients (requires user approval)", true
+				}
 			}
 			wm := s.assistant.findConnectedInstance()
 			if wm == nil || wm.IsReadOnly() {

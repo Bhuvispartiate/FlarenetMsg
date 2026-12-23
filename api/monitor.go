@@ -20,6 +20,7 @@ type InboxMessage struct {
 	InstanceName string    `json:"instance_name"`
 	MessageID    string    `json:"message_id"`
 	ChatJID      string    `json:"chat_jid"`
+	ChatName     string    `json:"chat_name,omitempty"`
 	SenderJID    string    `json:"sender_jid"`
 	SenderPhone  string    `json:"sender_phone"`
 	SenderName   string    `json:"sender_name"`
@@ -31,6 +32,36 @@ type InboxMessage struct {
 	AlertSent    bool      `json:"alert_sent"`
 	AlertReason  string    `json:"alert_reason,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
+}
+
+type ChatLabel struct {
+	ID            int64     `json:"id"`
+	InstanceName  string    `json:"instance_name"`
+	ChatJID       string    `json:"chat_jid"`
+	ChatName      string    `json:"chat_name"`
+	ChatType      string    `json:"chat_type"` // DM | GROUP
+	Label         string    `json:"label"`
+	Priority      string    `json:"priority"` // HIGH | MEDIUM | LOW
+	Tags          string    `json:"tags"`
+	Summary       string    `json:"summary"`
+	AutoLabeled   bool      `json:"auto_labeled"`
+	MessageCount  int       `json:"message_count"`
+	LastMessageAt time.Time `json:"last_message_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type PendingSend struct {
+	ID             int64      `json:"id"`
+	RequestedBy    string     `json:"requested_by"`
+	Target         string     `json:"target"`
+	RecipientLabel string     `json:"recipient_label"`
+	Message        string     `json:"message"`
+	Reason         string     `json:"reason"`
+	Status         string     `json:"status"` // PENDING | SENT | REJECTED | EXPIRED
+	MessageID      string     `json:"message_id,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+	ResolvedAt     *time.Time `json:"resolved_at,omitempty"`
 }
 
 type MonitorRule struct {
@@ -136,6 +167,7 @@ func (s *MonitorStore) migrate() error {
 			instance_name VARCHAR(128) NOT NULL,
 			message_id VARCHAR(255) NOT NULL,
 			chat_jid VARCHAR(255) NOT NULL,
+			chat_name VARCHAR(255) NOT NULL DEFAULT '',
 			sender_jid VARCHAR(255) NOT NULL DEFAULT '',
 			sender_phone VARCHAR(32) NOT NULL DEFAULT '',
 			sender_name VARCHAR(255) NOT NULL DEFAULT '',
@@ -163,13 +195,72 @@ func (s *MonitorStore) migrate() error {
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		)`, pk),
 		`CREATE INDEX IF NOT EXISTS idx_wa_monitor_rules_inst ON wa_monitor_rules (instance_name, enabled)`,
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS wa_chat_labels (
+			id %s,
+			instance_name VARCHAR(128) NOT NULL DEFAULT 'Bhuvi',
+			chat_jid VARCHAR(255) NOT NULL,
+			chat_name VARCHAR(255) NOT NULL DEFAULT '',
+			chat_type VARCHAR(16) NOT NULL DEFAULT 'DM',
+			label VARCHAR(64) NOT NULL DEFAULT 'Unlabeled',
+			priority VARCHAR(16) NOT NULL DEFAULT 'MEDIUM',
+			tags TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '',
+			auto_labeled BOOLEAN NOT NULL DEFAULT FALSE,
+			message_count INT NOT NULL DEFAULT 0,
+			last_message_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		)`, pk),
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_chat_labels_unique ON wa_chat_labels (instance_name, chat_jid)`,
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS wa_pending_sends (
+			id %s,
+			requested_by VARCHAR(32) NOT NULL,
+			target VARCHAR(255) NOT NULL,
+			recipient_label VARCHAR(255) NOT NULL DEFAULT '',
+			message TEXT NOT NULL,
+			reason TEXT NOT NULL DEFAULT '',
+			status VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+			message_id VARCHAR(255) NOT NULL DEFAULT '',
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			expires_at TIMESTAMP NOT NULL,
+			resolved_at TIMESTAMP
+		)`, pk),
+		`CREATE INDEX IF NOT EXISTS idx_wa_pending_sends_req ON wa_pending_sends (requested_by, status, id DESC)`,
 	}
 	for _, q := range queries {
 		if _, err := s.db.Exec(q); err != nil {
 			return fmt.Errorf("monitor migration failed: %w", err)
 		}
 	}
-	return nil
+	return s.ensureInboxChatNameColumn()
+}
+
+func (s *MonitorStore) ensureInboxChatNameColumn() error {
+	if !s.isSQLite {
+		_, err := s.db.Exec(`ALTER TABLE wa_inbox_messages ADD COLUMN IF NOT EXISTS chat_name VARCHAR(255) NOT NULL DEFAULT ''`)
+		return err
+	}
+	rows, err := s.db.Query(`PRAGMA table_info(wa_inbox_messages)`)
+	if err != nil {
+		return err
+	}
+	exists := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && strings.EqualFold(name, "chat_name") {
+			exists = true
+			break
+		}
+	}
+	_ = rows.Close()
+	if exists {
+		return nil
+	}
+	_, err = s.db.Exec(`ALTER TABLE wa_inbox_messages ADD COLUMN chat_name VARCHAR(255) NOT NULL DEFAULT ''`)
+	return err
 }
 
 func (s *MonitorStore) SaveInboxMessage(ctx context.Context, msg InboxMessage) (int64, bool, error) {
@@ -184,11 +275,11 @@ func (s *MonitorStore) SaveInboxMessage(ctx context.Context, msg InboxMessage) (
 	var id int64
 	err := s.db.QueryRowContext(ctx,
 		`INSERT INTO wa_inbox_messages
-		 (instance_name, message_id, chat_jid, sender_jid, sender_phone, sender_name, is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		 (instance_name, message_id, chat_jid, chat_name, sender_jid, sender_phone, sender_name, is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		 ON CONFLICT (instance_name, message_id) DO NOTHING
 		 RETURNING id`,
-		msg.InstanceName, msg.MessageID, msg.ChatJID, msg.SenderJID, msg.SenderPhone, msg.SenderName,
+		msg.InstanceName, msg.MessageID, msg.ChatJID, msg.ChatName, msg.SenderJID, msg.SenderPhone, msg.SenderName,
 		msg.IsGroup, msg.IsFromMe, msg.MessageType, msg.Body, ts, msg.AlertSent, msg.AlertReason,
 	).Scan(&id)
 	if err == sql.ErrNoRows {
@@ -197,6 +288,19 @@ func (s *MonitorStore) SaveInboxMessage(ctx context.Context, msg InboxMessage) (
 	if err != nil {
 		return 0, false, err
 	}
+
+	chatType := "DM"
+	if msg.IsGroup {
+		chatType = "GROUP"
+	}
+	displayName := strings.TrimSpace(msg.ChatName)
+	if displayName == "" && !msg.IsGroup {
+		displayName = strings.TrimSpace(msg.SenderName)
+		if displayName == "" {
+			displayName = msg.SenderPhone
+		}
+	}
+	_ = s.UpsertChatActivity(ctx, msg.InstanceName, msg.ChatJID, displayName, chatType, ts)
 
 	if !s.isSQLite {
 		preview := msg.Body
@@ -259,11 +363,11 @@ func (s *MonitorStore) ListInboxMessages(ctx context.Context, f InboxFilter) ([]
 	}
 	if sender := strings.TrimSpace(f.Sender); sender != "" {
 		p := addArg("%" + strings.ToLower(sender) + "%")
-		where = append(where, fmt.Sprintf("(LOWER(sender_phone) LIKE %s OR LOWER(sender_name) LIKE %s OR LOWER(chat_jid) LIKE %s)", p, p, p))
+		where = append(where, fmt.Sprintf("(LOWER(sender_phone) LIKE %s OR LOWER(sender_name) LIKE %s OR LOWER(chat_name) LIKE %s OR LOWER(chat_jid) LIKE %s)", p, p, p, p))
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
 		p := addArg("%" + strings.ToLower(q) + "%")
-		where = append(where, fmt.Sprintf("(LOWER(body) LIKE %s OR LOWER(sender_name) LIKE %s OR LOWER(sender_phone) LIKE %s)", p, p, p))
+		where = append(where, fmt.Sprintf("(LOWER(body) LIKE %s OR LOWER(chat_name) LIKE %s OR LOWER(sender_name) LIKE %s OR LOWER(sender_phone) LIKE %s)", p, p, p, p))
 	}
 
 	whereClause := ""
@@ -276,7 +380,7 @@ func (s *MonitorStore) ListInboxMessages(ctx context.Context, f InboxFilter) ([]
 	}
 	limitPlaceholder := addArg(limit)
 	query := fmt.Sprintf(
-		`SELECT id, instance_name, message_id, chat_jid, sender_jid, sender_phone, sender_name,
+		`SELECT id, instance_name, message_id, chat_jid, chat_name, sender_jid, sender_phone, sender_name,
 		        is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason, created_at
 		 FROM wa_inbox_messages %s
 		 ORDER BY id %s LIMIT %s`,
@@ -293,7 +397,7 @@ func (s *MonitorStore) ListInboxMessages(ctx context.Context, f InboxFilter) ([]
 	for rows.Next() {
 		var m InboxMessage
 		if err := rows.Scan(
-			&m.ID, &m.InstanceName, &m.MessageID, &m.ChatJID, &m.SenderJID,
+			&m.ID, &m.InstanceName, &m.MessageID, &m.ChatJID, &m.ChatName, &m.SenderJID,
 			&m.SenderPhone, &m.SenderName, &m.IsGroup, &m.IsFromMe, &m.MessageType,
 			&m.Body, &m.Timestamp, &m.AlertSent, &m.AlertReason, &m.CreatedAt,
 		); err == nil {
@@ -301,6 +405,432 @@ func (s *MonitorStore) ListInboxMessages(ctx context.Context, f InboxFilter) ([]
 		}
 	}
 	return out, rows.Err()
+}
+
+func normalizeChatPriority(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "HIGH", "URGENT", "VIP":
+		return "HIGH"
+	case "LOW":
+		return "LOW"
+	default:
+		return "MEDIUM"
+	}
+}
+
+func (s *MonitorStore) UpsertChatActivity(ctx context.Context, instanceName, chatJID, chatName, chatType string, msgTS time.Time) error {
+	if strings.TrimSpace(instanceName) == "" || strings.TrimSpace(chatJID) == "" {
+		return nil
+	}
+	if chatType == "" {
+		chatType = "DM"
+	}
+	now := time.Now().UTC()
+	if msgTS.IsZero() {
+		msgTS = now
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO wa_chat_labels (instance_name, chat_jid, chat_name, chat_type, label, priority, message_count, last_message_at, updated_at)
+		VALUES ($1, $2, $3, $4, 'Unlabeled', 'MEDIUM', 1, $5, $6)
+		ON CONFLICT (instance_name, chat_jid) DO UPDATE SET
+			chat_name = CASE WHEN COALESCE(wa_chat_labels.chat_name, '') = '' AND EXCLUDED.chat_name <> '' THEN EXCLUDED.chat_name ELSE wa_chat_labels.chat_name END,
+			message_count = wa_chat_labels.message_count + 1,
+			last_message_at = EXCLUDED.last_message_at,
+			updated_at = EXCLUDED.updated_at`,
+		instanceName, chatJID, strings.TrimSpace(chatName), chatType, msgTS.UTC(), now,
+	)
+	return err
+}
+
+func (s *MonitorStore) SetChatLabel(ctx context.Context, lbl ChatLabel) error {
+	inst := strings.TrimSpace(lbl.InstanceName)
+	if inst == "" {
+		inst = "Bhuvi"
+	}
+	chatJID := strings.TrimSpace(lbl.ChatJID)
+	if chatJID == "" {
+		return fmt.Errorf("chat_jid is required")
+	}
+	chatType := strings.ToUpper(strings.TrimSpace(lbl.ChatType))
+	if chatType != "GROUP" {
+		if strings.HasSuffix(chatJID, "@g.us") {
+			chatType = "GROUP"
+		} else {
+			chatType = "DM"
+		}
+	}
+	labelVal := strings.TrimSpace(lbl.Label)
+	if labelVal == "" {
+		labelVal = "General"
+	}
+	prio := normalizeChatPriority(lbl.Priority)
+	tags := normalizeTags(lbl.Tags)
+	summary := strings.TrimSpace(lbl.Summary)
+	now := time.Now().UTC()
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO wa_chat_labels (instance_name, chat_jid, chat_name, chat_type, label, priority, tags, summary, auto_labeled, last_message_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+		ON CONFLICT (instance_name, chat_jid) DO UPDATE SET
+			chat_name = CASE WHEN EXCLUDED.chat_name <> '' THEN EXCLUDED.chat_name ELSE wa_chat_labels.chat_name END,
+			label = EXCLUDED.label,
+			priority = EXCLUDED.priority,
+			tags = CASE WHEN EXCLUDED.tags <> '' THEN EXCLUDED.tags ELSE wa_chat_labels.tags END,
+			summary = CASE WHEN EXCLUDED.summary <> '' THEN EXCLUDED.summary ELSE wa_chat_labels.summary END,
+			auto_labeled = EXCLUDED.auto_labeled,
+			updated_at = EXCLUDED.updated_at`,
+		inst, chatJID, strings.TrimSpace(lbl.ChatName), chatType, labelVal, prio, tags, summary, lbl.AutoLabeled, now,
+	)
+	return err
+}
+
+func (s *MonitorStore) ListChatLabels(ctx context.Context, instanceName, labelFilter string, limit int) ([]ChatLabel, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	var where []string
+	var args []interface{}
+	add := func(v interface{}) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if strings.TrimSpace(instanceName) != "" {
+		where = append(where, "LOWER(instance_name) = LOWER("+add(strings.TrimSpace(instanceName))+")")
+	}
+	if strings.TrimSpace(labelFilter) != "" {
+		where = append(where, "LOWER(label) LIKE "+add("%"+strings.ToLower(strings.TrimSpace(labelFilter))+"%"))
+	}
+	wc := ""
+	if len(where) > 0 {
+		wc = "WHERE " + strings.Join(where, " AND ")
+	}
+	limPH := add(limit)
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id, instance_name, chat_jid, chat_name, chat_type, label, priority, tags, summary, auto_labeled, message_count, last_message_at, updated_at
+		FROM wa_chat_labels %s
+		ORDER BY last_message_at DESC, id DESC LIMIT %s`, wc, limPH), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ChatLabel
+	for rows.Next() {
+		var c ChatLabel
+		if err := rows.Scan(&c.ID, &c.InstanceName, &c.ChatJID, &c.ChatName, &c.ChatType, &c.Label, &c.Priority, &c.Tags, &c.Summary, &c.AutoLabeled, &c.MessageCount, &c.LastMessageAt, &c.UpdatedAt); err == nil {
+			out = append(out, c)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *MonitorStore) FindMatchingChat(ctx context.Context, instanceName, query string) (*ChatLabel, error) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return nil, fmt.Errorf("chat query required")
+	}
+	all, err := s.ListChatLabels(ctx, instanceName, "", 200)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if strings.EqualFold(all[i].ChatJID, q) || strings.EqualFold(all[i].ChatName, q) {
+			return &all[i], nil
+		}
+	}
+	for i := range all {
+		if strings.Contains(strings.ToLower(all[i].ChatName), q) ||
+			strings.Contains(strings.ToLower(all[i].ChatJID), q) ||
+			strings.Contains(strings.ToLower(all[i].Label), q) ||
+			strings.Contains(strings.ToLower(all[i].Tags), q) {
+			return &all[i], nil
+		}
+	}
+	// Fallback: inspect wa_inbox_messages by sender_name or sender_phone
+	msgs, err := s.ListInboxMessages(ctx, InboxFilter{InstanceName: instanceName, Sender: query, Limit: 1})
+	if err == nil && len(msgs) > 0 {
+		name := msgs[0].ChatName
+		if name == "" {
+			name = msgs[0].SenderName
+		}
+		if name == "" {
+			name = msgs[0].SenderPhone
+		}
+		ct := "DM"
+		if msgs[0].IsGroup {
+			ct = "GROUP"
+		}
+		return &ChatLabel{
+			InstanceName: msgs[0].InstanceName,
+			ChatJID:      msgs[0].ChatJID,
+			ChatName:     name,
+			ChatType:     ct,
+			Label:        "Unlabeled",
+			Priority:     "MEDIUM",
+		}, nil
+	}
+	return nil, nil
+}
+
+// GetChatConversation returns the chronological conversation thread (up to limit newest messages)
+// for a matched chat_jid, chat_name, sender_name, or phone.
+func (s *MonitorStore) GetChatConversation(ctx context.Context, instanceName, chatQuery string, limit int) ([]InboxMessage, *ChatLabel, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	if limit > 150 {
+		limit = 150
+	}
+	chat, _ := s.FindMatchingChat(ctx, instanceName, chatQuery)
+	if chat == nil {
+		return nil, nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, instance_name, message_id, chat_jid, chat_name, sender_jid, sender_phone, sender_name,
+		       is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason, created_at
+		FROM (
+			SELECT id, instance_name, message_id, chat_jid, chat_name, sender_jid, sender_phone, sender_name,
+			       is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason, created_at
+			FROM wa_inbox_messages
+			WHERE LOWER(instance_name) = LOWER($1) AND chat_jid = $2
+			ORDER BY id DESC LIMIT $3
+		) sub
+		ORDER BY id ASC`,
+		chat.InstanceName, chat.ChatJID, limit,
+	)
+	if err != nil {
+		return nil, chat, err
+	}
+	defer rows.Close()
+
+	var msgs []InboxMessage
+	for rows.Next() {
+		var m InboxMessage
+		if err := rows.Scan(
+			&m.ID, &m.InstanceName, &m.MessageID, &m.ChatJID, &m.ChatName, &m.SenderJID,
+			&m.SenderPhone, &m.SenderName, &m.IsGroup, &m.IsFromMe, &m.MessageType,
+			&m.Body, &m.Timestamp, &m.AlertSent, &m.AlertReason, &m.CreatedAt,
+		); err == nil {
+			msgs = append(msgs, m)
+		}
+	}
+	return msgs, chat, rows.Err()
+}
+
+// SearchRelevantInboxMessages searches stored Main Account messages across all history by keywords.
+func (s *MonitorStore) SearchRelevantInboxMessages(ctx context.Context, instanceName, query string, limit int) ([]InboxMessage, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	keywords := extractMemoryKeywords(query)
+	if len(keywords) == 0 {
+		return s.ListInboxMessages(ctx, InboxFilter{InstanceName: instanceName, Limit: limit})
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, instance_name, message_id, chat_jid, chat_name, sender_jid, sender_phone, sender_name,
+		       is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason, created_at
+		FROM wa_inbox_messages
+		WHERE LOWER(instance_name) = LOWER($1)
+		ORDER BY id DESC LIMIT 400`,
+		instanceName,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type scoredMsg struct {
+		msg   InboxMessage
+		score int
+	}
+	var scored []scoredMsg
+	for rows.Next() {
+		var m InboxMessage
+		if err := rows.Scan(
+			&m.ID, &m.InstanceName, &m.MessageID, &m.ChatJID, &m.ChatName, &m.SenderJID,
+			&m.SenderPhone, &m.SenderName, &m.IsGroup, &m.IsFromMe, &m.MessageType,
+			&m.Body, &m.Timestamp, &m.AlertSent, &m.AlertReason, &m.CreatedAt,
+		); err != nil {
+			continue
+		}
+		hay := strings.ToLower(m.ChatName + " " + m.SenderName + " " + m.SenderPhone + " " + m.Body)
+		score := 0
+		for _, kw := range keywords {
+			if strings.Contains(hay, kw) {
+				score++
+			}
+		}
+		if score > 0 {
+			scored = append(scored, scoredMsg{msg: m, score: score})
+		}
+	}
+	_ = rows.Close()
+
+	for i := 0; i < len(scored); i++ {
+		for j := i + 1; j < len(scored); j++ {
+			if scored[j].score > scored[i].score || (scored[j].score == scored[i].score && scored[j].msg.ID > scored[i].msg.ID) {
+				scored[i], scored[j] = scored[j], scored[i]
+			}
+		}
+	}
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	// Return chronologically so conversations read naturally.
+	for i := 0; i < len(scored); i++ {
+		for j := i + 1; j < len(scored); j++ {
+			if scored[j].msg.ID < scored[i].msg.ID {
+				scored[i], scored[j] = scored[j], scored[i]
+			}
+		}
+	}
+	var out []InboxMessage
+	for _, sItem := range scored {
+		out = append(out, sItem.msg)
+	}
+	return out, nil
+}
+
+// ResolveRecipientTarget looks up a contact phone or group JID from Main Account history.
+func (s *MonitorStore) ResolveRecipientTarget(ctx context.Context, instanceName, nameOrTarget string) (target string, label string) {
+	raw := strings.TrimSpace(nameOrTarget)
+	if raw == "" {
+		return "", ""
+	}
+	if strings.Contains(raw, "@") {
+		return raw, raw
+	}
+	digits := nonDigitRegexp.ReplaceAllString(raw, "")
+	if len(digits) >= 10 {
+		norm := normalizePhone(raw)
+		return norm, norm
+	}
+	chat, _ := s.FindMatchingChat(ctx, instanceName, raw)
+	if chat != nil && chat.ChatJID != "" {
+		disp := chat.ChatName
+		if disp == "" {
+			disp = raw
+		}
+		if strings.HasSuffix(chat.ChatJID, "@s.whatsapp.net") {
+			if phone := strings.TrimSuffix(chat.ChatJID, "@s.whatsapp.net"); phone != "" {
+				return phone, disp
+			}
+		}
+		return chat.ChatJID, disp
+	}
+	return "", ""
+}
+
+func (s *MonitorStore) expireOldPendingSends(ctx context.Context) {
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE wa_pending_sends SET status = 'EXPIRED', resolved_at = $1 WHERE status = 'PENDING' AND expires_at < $1`,
+		time.Now().UTC(),
+	)
+}
+
+func (s *MonitorStore) CreatePendingSend(ctx context.Context, requestedBy, target, recipientLabel, message, reason string) (PendingSend, error) {
+	s.expireOldPendingSends(ctx)
+	target = strings.TrimSpace(target)
+	message = strings.TrimSpace(message)
+	if target == "" || message == "" {
+		return PendingSend{}, fmt.Errorf("target and message are required")
+	}
+	if strings.TrimSpace(recipientLabel) == "" {
+		recipientLabel = target
+	}
+	now := time.Now().UTC()
+	exp := now.Add(30 * time.Minute)
+	var id int64
+	err := s.db.QueryRowContext(ctx, `
+		INSERT INTO wa_pending_sends (requested_by, target, recipient_label, message, reason, status, expires_at)
+		VALUES ($1, $2, $3, $4, $5, 'PENDING', $6) RETURNING id`,
+		requestedBy, target, strings.TrimSpace(recipientLabel), message, strings.TrimSpace(reason), exp,
+	).Scan(&id)
+	if err != nil {
+		return PendingSend{}, err
+	}
+	return PendingSend{
+		ID:             id,
+		RequestedBy:    requestedBy,
+		Target:         target,
+		RecipientLabel: strings.TrimSpace(recipientLabel),
+		Message:        message,
+		Reason:         strings.TrimSpace(reason),
+		Status:         "PENDING",
+		CreatedAt:      now,
+		ExpiresAt:      exp,
+	}, nil
+}
+
+func (s *MonitorStore) ListPendingSends(ctx context.Context, requestedBy string) ([]PendingSend, error) {
+	s.expireOldPendingSends(ctx)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, requested_by, target, recipient_label, message, reason, status, message_id, created_at, expires_at, resolved_at
+		FROM wa_pending_sends
+		WHERE requested_by = $1 AND status = 'PENDING'
+		ORDER BY id DESC LIMIT 10`,
+		requestedBy,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PendingSend
+	for rows.Next() {
+		var p PendingSend
+		var resAt sql.NullTime
+		if err := rows.Scan(&p.ID, &p.RequestedBy, &p.Target, &p.RecipientLabel, &p.Message, &p.Reason, &p.Status, &p.MessageID, &p.CreatedAt, &p.ExpiresAt, &resAt); err == nil {
+			if resAt.Valid {
+				t := resAt.Time
+				p.ResolvedAt = &t
+			}
+			out = append(out, p)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *MonitorStore) GetPendingSendByID(ctx context.Context, requestedBy string, id int64) (*PendingSend, error) {
+	s.expireOldPendingSends(ctx)
+	var row *sql.Row
+	if id > 0 {
+		row = s.db.QueryRowContext(ctx, `
+			SELECT id, requested_by, target, recipient_label, message, reason, status, message_id, created_at, expires_at, resolved_at
+			FROM wa_pending_sends WHERE requested_by = $1 AND id = $2 AND status = 'PENDING'`,
+			requestedBy, id,
+		)
+	} else {
+		row = s.db.QueryRowContext(ctx, `
+			SELECT id, requested_by, target, recipient_label, message, reason, status, message_id, created_at, expires_at, resolved_at
+			FROM wa_pending_sends WHERE requested_by = $1 AND status = 'PENDING' ORDER BY id DESC LIMIT 1`,
+			requestedBy,
+		)
+	}
+	var p PendingSend
+	var resAt sql.NullTime
+	if err := row.Scan(&p.ID, &p.RequestedBy, &p.Target, &p.RecipientLabel, &p.Message, &p.Reason, &p.Status, &p.MessageID, &p.CreatedAt, &p.ExpiresAt, &resAt); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if resAt.Valid {
+		t := resAt.Time
+		p.ResolvedAt = &t
+	}
+	return &p, nil
+}
+
+func (s *MonitorStore) ResolvePendingSend(ctx context.Context, id int64, status, messageID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE wa_pending_sends SET status = $1, message_id = $2, resolved_at = $3 WHERE id = $4`,
+		status, messageID, time.Now().UTC(), id,
+	)
+	return err
 }
 
 func (s *MonitorStore) GetInboxStats(ctx context.Context, instanceName string) (map[string]interface{}, error) {
@@ -449,6 +979,10 @@ type MonitorService struct {
 	envKeywords   []string
 	aiTriage      bool
 	readOnlyNames map[string]bool
+	chatNameMu    sync.RWMutex
+	chatNameCache map[string]string
+	labelMu       sync.Mutex
+	labelingInRun map[string]bool
 }
 
 func parseReadOnlyInstanceSet(raw string) map[string]bool {
@@ -489,7 +1023,56 @@ func NewMonitorService(store *MonitorStore, hub *InboxHub, im *InstanceManager, 
 		envKeywords:   kw,
 		aiTriage:      aiTriage,
 		readOnlyNames: parseReadOnlyInstanceSet(os.Getenv("READONLY_INSTANCES")),
+		chatNameCache: make(map[string]string),
+		labelingInRun: make(map[string]bool),
 	}
+}
+
+func (m *MonitorService) resolveChatName(wm *WhatsAppManager, evt *events.Message, senderPhone string) string {
+	chatJID := evt.Info.Chat.String()
+	m.chatNameMu.RLock()
+	cached := m.chatNameCache[chatJID]
+	m.chatNameMu.RUnlock()
+	if cached != "" {
+		return cached
+	}
+
+	var resolved string
+	if evt.Info.IsGroup {
+		if wm != nil && wm.client != nil && wm.client.IsConnected() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if gi, err := wm.client.GetGroupInfo(ctx, evt.Info.Chat); err == nil && gi != nil && strings.TrimSpace(gi.Name) != "" {
+				resolved = strings.TrimSpace(gi.Name)
+			}
+			cancel()
+		}
+	} else {
+		if wm != nil && wm.client != nil && wm.client.Store != nil && wm.client.Store.Contacts != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if ci, err := wm.client.Store.Contacts.GetContact(ctx, evt.Info.Chat); err == nil && ci.Found {
+				for _, cand := range []string{ci.FullName, ci.FirstName, ci.BusinessName, ci.PushName} {
+					if strings.TrimSpace(cand) != "" {
+						resolved = strings.TrimSpace(cand)
+						break
+					}
+				}
+			}
+			cancel()
+		}
+		if resolved == "" && strings.TrimSpace(evt.Info.PushName) != "" && !evt.Info.IsFromMe {
+			resolved = strings.TrimSpace(evt.Info.PushName)
+		}
+		if resolved == "" {
+			resolved = senderPhone
+		}
+	}
+
+	if resolved != "" {
+		m.chatNameMu.Lock()
+		m.chatNameCache[chatJID] = resolved
+		m.chatNameMu.Unlock()
+	}
+	return resolved
 }
 
 func (m *MonitorService) IsReadOnlyName(name string) bool {
@@ -602,10 +1185,13 @@ func (m *MonitorService) HandleReadOnlyMessage(wm *WhatsAppManager, evt *events.
 		ts = time.Now().UTC()
 	}
 
+	chatName := m.resolveChatName(wm, evt, senderPhone)
+
 	msg := InboxMessage{
 		InstanceName: wm.instanceName,
 		MessageID:    evt.Info.ID,
 		ChatJID:      evt.Info.Chat.String(),
+		ChatName:     chatName,
 		SenderJID:    evt.Info.Sender.String(),
 		SenderPhone:  senderPhone,
 		SenderName:   strings.TrimSpace(evt.Info.PushName),
@@ -633,11 +1219,146 @@ func (m *MonitorService) HandleReadOnlyMessage(wm *WhatsAppManager, evt *events.
 	// Publish to real-time SSE & MCP watchers immediately.
 	m.hub.Publish(msg)
 
+	// Periodically auto-label chat in the background when enough history accumulates.
+	if m.assistant != nil && m.assistant.ai != nil && m.assistant.ai.IsConfigured() {
+		go m.maybeAutoLabelChat(msg.InstanceName, msg.ChatJID)
+	}
+
 	if msg.IsFromMe || time.Since(ts) > maxOfflineMessageAge || m.alertMode == "off" {
 		return
 	}
 
 	m.evaluateAndAlert(ctx, msg)
+}
+
+func (m *MonitorService) maybeAutoLabelChat(instanceName, chatJID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	all, err := m.store.ListChatLabels(ctx, instanceName, "", 200)
+	if err != nil {
+		return
+	}
+	for _, c := range all {
+		if c.ChatJID != chatJID {
+			continue
+		}
+		if (c.Label == "Unlabeled" && c.MessageCount >= 3) || (c.AutoLabeled && c.MessageCount > 0 && c.MessageCount%15 == 0) {
+			_, _ = m.LabelChatFromHistory(ctx, instanceName, chatJID)
+		}
+		break
+	}
+}
+
+// LabelChatFromHistory analyzes stored conversation messages for a chat/group using AI
+// and persists its label, priority, tags, and 1-sentence summary in wa_chat_labels.
+func (m *MonitorService) LabelChatFromHistory(ctx context.Context, instanceName, chatQuery string) (*ChatLabel, error) {
+	if m == nil || m.store == nil || m.assistant == nil || m.assistant.ai == nil || !m.assistant.ai.IsConfigured() {
+		return nil, fmt.Errorf("AI labeling not configured")
+	}
+	msgs, chat, err := m.store.GetChatConversation(ctx, instanceName, chatQuery, 25)
+	if err != nil {
+		return nil, err
+	}
+	if chat == nil || len(msgs) == 0 {
+		return nil, fmt.Errorf("no conversation found for %q", chatQuery)
+	}
+
+	m.labelMu.Lock()
+	if m.labelingInRun[chat.ChatJID] {
+		m.labelMu.Unlock()
+		return chat, nil
+	}
+	m.labelingInRun[chat.ChatJID] = true
+	m.labelMu.Unlock()
+	defer func() {
+		m.labelMu.Lock()
+		delete(m.labelingInRun, chat.ChatJID)
+		m.labelMu.Unlock()
+	}()
+
+	var convo strings.Builder
+	for _, msg := range msgs {
+		who := msg.SenderName
+		if who == "" {
+			who = msg.SenderPhone
+		}
+		if msg.IsFromMe {
+			who = "Owner"
+		}
+		fmt.Fprintf(&convo, "- %s: %s\n", who, msg.Body)
+	}
+
+	sysPrompt := `You classify WhatsApp chats and groups based on their past conversation.
+Respond with valid JSON ONLY:
+{"label":"Client|Partner|Team|Project|Personal|Finance|Lead|Support|Spam|General","priority":"HIGH|MEDIUM|LOW","tags":"comma, separated, keywords","summary":"1 concise sentence summarizing what this chat/group is about"}`
+	userPrompt := fmt.Sprintf("Chat Name: %s\nChat Type: %s\nMessages:\n%s", chat.ChatName, chat.ChatType, convo.String())
+
+	raw, err := m.assistant.ai.AnalyzeJSON(ctx, sysPrompt, userPrompt)
+	if err != nil {
+		return nil, err
+	}
+	if start := strings.IndexByte(raw, '{'); start >= 0 {
+		if end := strings.LastIndexByte(raw, '}'); end > start {
+			raw = raw[start : end+1]
+		}
+	}
+	var parsed struct {
+		Label    string `json:"label"`
+		Priority string `json:"priority"`
+		Tags     string `json:"tags"`
+		Summary  string `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, fmt.Errorf("invalid label JSON: %w", err)
+	}
+	updated := ChatLabel{
+		InstanceName: chat.InstanceName,
+		ChatJID:      chat.ChatJID,
+		ChatName:     chat.ChatName,
+		ChatType:     chat.ChatType,
+		Label:        strings.TrimSpace(parsed.Label),
+		Priority:     normalizeChatPriority(parsed.Priority),
+		Tags:         normalizeTags(parsed.Tags),
+		Summary:      strings.TrimSpace(parsed.Summary),
+		AutoLabeled:  true,
+	}
+	if err := m.store.SetChatLabel(ctx, updated); err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+// AutoLabelChats labels either one matched chat or up to maxChats unlabeled chats based on conversation history.
+func (m *MonitorService) AutoLabelChats(ctx context.Context, instanceName, chatQuery string, maxChats int) ([]ChatLabel, error) {
+	if strings.TrimSpace(chatQuery) != "" {
+		lbl, err := m.LabelChatFromHistory(ctx, instanceName, chatQuery)
+		if err != nil {
+			return nil, err
+		}
+		return []ChatLabel{*lbl}, nil
+	}
+	if maxChats <= 0 {
+		maxChats = 10
+	}
+	all, err := m.store.ListChatLabels(ctx, instanceName, "", 100)
+	if err != nil {
+		return nil, err
+	}
+	var results []ChatLabel
+	for _, c := range all {
+		if c.Label != "Unlabeled" && strings.TrimSpace(c.Summary) != "" {
+			continue
+		}
+		lbl, err := m.LabelChatFromHistory(ctx, c.InstanceName, c.ChatJID)
+		if err == nil && lbl != nil {
+			results = append(results, *lbl)
+		}
+		if len(results) >= maxChats {
+			break
+		}
+	}
+	return results, nil
 }
 
 var defaultUrgentAlertKeywords = []string{

@@ -43,6 +43,9 @@ Add to your MCP config (`mcp_config.json`):
 - `search_inbox_messages` — Search captured messages in Neon by keyword, sender, or phone.
 - `watch_realtime_messages` — Wait in real time via `InboxHub` or Neon `LISTEN wa_inbox_new` for incoming messages.
 - `get_inbox_stats` — Message totals, DM/group breakdown, alert counts, and top senders.
+- `get_chat_conversation` — Read the stored conversation thread and label metadata for any Main Account contact or group.
+- `list_chat_labels`, `set_chat_label`, `auto_label_chats` — View, manually set, or AI-classify labels (`Client`, `Partner`, `Team`, `Project`, etc.) on Main Account chats and groups from their past conversation.
 - `list_alert_rules`, `add_alert_rule`, `delete_alert_rule` — Manage `KEYWORD`, `SENDER`, `GROUP`, or `ALL_DM` rules with `ALERT` or `ALERT_AND_REMIND`.
-- `send_wingman_alert` — Send an instant WhatsApp alert exclusively from `WingMan` (blocked on `Bhuvi`).
+- `propose_wingman_message` — Queue a message from `WingMan` to any contact/group with **mandatory WhatsApp approval** (`approve #<id>`) from the owner before sending.
+- `send_wingman_alert` — Send an instant WhatsApp self-alert exclusively to `ALLOWED_SENDER_PHONES` via `WingMan` (blocked on `Bhuvi`).
 - `create_wingman_reminder` — Schedule a WingMan follow-up reminder in Neon.

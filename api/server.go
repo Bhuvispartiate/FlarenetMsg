@@ -568,9 +568,20 @@ func (wm *WhatsAppManager) SendTextMessage(phone string, message string) (string
 		}
 	}
 
-	cleanPhone := normalizePhone(phone)
-
-	recipientJID := types.NewJID(cleanPhone, types.DefaultUserServer)
+	var recipientJID types.JID
+	var logRecipient string
+	if strings.Contains(phone, "@") {
+		parsed, err := types.ParseJID(strings.TrimSpace(phone))
+		if err != nil {
+			return "", fmt.Errorf("invalid target JID %q: %w", phone, err)
+		}
+		recipientJID = parsed
+		logRecipient = parsed.String()
+	} else {
+		cleanPhone := normalizePhone(phone)
+		recipientJID = types.NewJID(cleanPhone, types.DefaultUserServer)
+		logRecipient = cleanPhone
+	}
 
 	msg := &waProto.Message{
 		Conversation: proto.String(message),
@@ -582,7 +593,7 @@ func (wm *WhatsAppManager) SendTextMessage(phone string, message string) (string
 	}
 
 	_, _ = wm.im.db.Exec("INSERT INTO wa_message_logs (instance_name, recipient, message, status, message_id) VALUES ($1, $2, $3, $4, $5)",
-		wm.instanceName, cleanPhone, message, "SENT", resp.ID)
+		wm.instanceName, logRecipient, message, "SENT", resp.ID)
 
 	return resp.ID, nil
 }
@@ -1089,6 +1100,144 @@ func main() {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"success": true, "data": stats})
+	})
+
+	inboxAPI.GET("/chats", func(c *gin.Context) {
+		inst := strings.TrimSpace(c.Query("instance"))
+		if roInst := c.GetString("auth_readonly_instance"); roInst != "" {
+			inst = roInst
+		} else if inst == "" {
+			inst = strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+			if inst == "" {
+				inst = "Bhuvi"
+			}
+		}
+		limit := 50
+		if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+			_, _ = fmt.Sscanf(raw, "%d", &limit)
+		}
+		chats, err := monitorStore.ListChatLabels(c.Request.Context(), inst, c.Query("label"), limit)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if chats == nil {
+			chats = make([]ChatLabel, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": chats})
+	})
+
+	inboxAPI.GET("/conversation", func(c *gin.Context) {
+		inst := strings.TrimSpace(c.Query("instance"))
+		if roInst := c.GetString("auth_readonly_instance"); roInst != "" {
+			inst = roInst
+		} else if inst == "" {
+			inst = strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+			if inst == "" {
+				inst = "Bhuvi"
+			}
+		}
+		chatQuery := strings.TrimSpace(c.Query("chat"))
+		if chatQuery == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "chat query parameter is required"})
+			return
+		}
+		limit := 50
+		if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+			_, _ = fmt.Sscanf(raw, "%d", &limit)
+		}
+		msgs, lbl, err := monitorStore.GetChatConversation(c.Request.Context(), inst, chatQuery, limit)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if msgs == nil {
+			msgs = make([]InboxMessage, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"chat": lbl, "messages": msgs}})
+	})
+
+	inboxAPI.PUT("/labels", func(c *gin.Context) {
+		var req struct {
+			InstanceName string `json:"instance_name"`
+			ChatJID      string `json:"chat_jid"`
+			ChatName     string `json:"chat_name"`
+			Label        string `json:"label" binding:"required"`
+			Priority     string `json:"priority"`
+			Tags         string `json:"tags"`
+			Summary      string `json:"summary"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		inst := strings.TrimSpace(req.InstanceName)
+		if inst == "" {
+			inst = "Bhuvi"
+		}
+		chatJID := strings.TrimSpace(req.ChatJID)
+		chatName := strings.TrimSpace(req.ChatName)
+		if chatJID == "" && chatName != "" {
+			if found, _ := monitorStore.FindMatchingChat(c.Request.Context(), inst, chatName); found != nil {
+				chatJID = found.ChatJID
+				if found.ChatName != "" {
+					chatName = found.ChatName
+				}
+			}
+		}
+		if chatJID == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "chat_jid or matching chat_name is required"})
+			return
+		}
+		if err := monitorStore.SetChatLabel(c.Request.Context(), ChatLabel{
+			InstanceName: inst,
+			ChatJID:      chatJID,
+			ChatName:     chatName,
+			Label:        req.Label,
+			Priority:     req.Priority,
+			Tags:         req.Tags,
+			Summary:      req.Summary,
+			AutoLabeled:  false,
+		}); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true})
+	})
+
+	inboxAPI.POST("/labels/auto", func(c *gin.Context) {
+		var req struct {
+			InstanceName string `json:"instance_name"`
+			Chat         string `json:"chat"`
+			Limit        int    `json:"limit"`
+		}
+		_ = c.ShouldBindJSON(&req)
+		inst := strings.TrimSpace(req.InstanceName)
+		if inst == "" {
+			inst = "Bhuvi"
+		}
+		labeled, err := monitor.AutoLabelChats(c.Request.Context(), inst, req.Chat, req.Limit)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": labeled})
+	})
+
+	inboxAPI.GET("/pending-sends", func(c *gin.Context) {
+		owner := ""
+		if len(assistant.cfg.AllowedPhones) > 0 {
+			owner = assistant.cfg.AllowedPhones[0]
+		}
+		list, err := monitorStore.ListPendingSends(c.Request.Context(), owner)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if list == nil {
+			list = make([]PendingSend, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": list})
 	})
 
 	inboxAPI.GET("/stream", func(c *gin.Context) {

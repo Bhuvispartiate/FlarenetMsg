@@ -36,6 +36,9 @@ type AIAction struct {
 	TitleMatch   string `json:"title_match,omitempty"`
 	NoteType     string `json:"note_type,omitempty"` // PROJECT | PERSON | DECISION | PREFERENCE | IDEA | RULE | FACT
 	Tags         string `json:"tags,omitempty"`
+	Phone        string `json:"phone,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	Priority     string `json:"priority,omitempty"`
 }
 
 type AIActionResponse struct {
@@ -59,7 +62,9 @@ type AIContextPayload struct {
 	MemoryIndex     []Note
 	RecentNotes     []Note
 	RecalledNotes   []Note
+	ChatDirectory   []ChatLabel
 	RecentInbox     []InboxMessage
+	PendingSends    []PendingSend
 	SkillMarkdown   string
 	CustomPersona   string
 }
@@ -260,33 +265,50 @@ func (c *AIClient) hasProvider(p string) bool {
 }
 
 func (c *AIClient) Analyze(ctx context.Context, payload AIContextPayload) (*AIActionResponse, error) {
-	if !c.IsConfigured() {
-		return nil, errors.New("no AI provider configured (set GEMINI_API_KEYS, OPENROUTER_API_KEY, GROQ_API_KEY, CUSTOM_AI_URL, or OLLAMA_URL)")
-	}
-
 	systemPrompt := buildAssistantSystemPrompt(payload.SkillMarkdown, payload.CustomPersona)
 	userPrompt := buildAssistantUserPrompt(payload, c.loc)
 
+	raw, err := c.callProviderJSON(ctx, payload.DeepReasoning, systemPrompt, userPrompt)
+	if err != nil {
+		return nil, err
+	}
+	return parseAIActionResponse(raw)
+}
+
+// AnalyzeJSON executes a raw JSON-returning prompt through the configured multi-provider failover chain.
+func (c *AIClient) AnalyzeJSON(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	raw, err := c.callProviderJSON(ctx, false, systemPrompt, userPrompt)
+	if err != nil {
+		return "", err
+	}
+	return stripMarkdownJSON(raw), nil
+}
+
+func (c *AIClient) callProviderJSON(ctx context.Context, deepReasoning bool, systemPrompt, userPrompt string) (string, error) {
+	if !c.IsConfigured() {
+		return "", errors.New("no AI provider configured (set GEMINI_API_KEYS, OPENROUTER_API_KEY, GROQ_API_KEY, CUSTOM_AI_URL, or OLLAMA_URL)")
+	}
+
 	var lastErr error
 	for _, p := range c.providerOrder() {
-		var resp *AIActionResponse
+		var raw string
 		var err error
 		switch p {
 		case "ollama":
-			resp, err = retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (*AIActionResponse, error) {
+			raw, err = retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (string, error) {
 				return c.callOllama(ctx, systemPrompt, userPrompt)
 			})
 		case "gemini":
-			resp, err = c.callGeminiWithFallbacks(ctx, payload.DeepReasoning, systemPrompt, userPrompt)
+			raw, err = c.callGeminiWithFallbacks(ctx, deepReasoning, systemPrompt, userPrompt)
 		case "openrouter":
-			resp, err = c.callOpenRouterRoundRobin(ctx, systemPrompt, userPrompt)
+			raw, err = c.callOpenRouterRoundRobin(ctx, systemPrompt, userPrompt)
 		case "groq":
-			resp, err = c.callGroqRoundRobin(ctx, systemPrompt, userPrompt)
+			raw, err = c.callGroqRoundRobin(ctx, systemPrompt, userPrompt)
 		case "custom":
-			resp, err = c.callCustomRoundRobin(ctx, systemPrompt, userPrompt)
+			raw, err = c.callCustomRoundRobin(ctx, systemPrompt, userPrompt)
 		}
 		if err == nil {
-			return resp, nil
+			return raw, nil
 		}
 		lastErr = err
 		fmt.Printf("[AI] Provider %s failed: %v\n", p, err)
@@ -295,7 +317,7 @@ func (c *AIClient) Analyze(ctx context.Context, payload AIContextPayload) (*AIAc
 	if lastErr == nil {
 		lastErr = errors.New("no eligible AI provider available")
 	}
-	return nil, lastErr
+	return "", lastErr
 }
 
 func retryWithBackoff[T any](ctx context.Context, waits []time.Duration, fn func() (T, error)) (T, error) {
@@ -337,7 +359,7 @@ func isRetriableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= 500
 }
 
-func (c *AIClient) callOllama(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callOllama(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
 	url := c.ollamaURL + "/api/chat"
 
 	reqBody := map[string]interface{}{
@@ -355,18 +377,18 @@ func (c *AIClient) callOllama(ctx context.Context, systemPrompt, userPrompt stri
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, &retriableAIError{err: err}
+		return "", &retriableAIError{err: err}
 	}
 	defer resp.Body.Close()
 
@@ -374,9 +396,9 @@ func (c *AIClient) callOllama(ctx context.Context, systemPrompt, userPrompt stri
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("ollama HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 		if isRetriableStatus(resp.StatusCode) {
-			return nil, &retriableAIError{err: err}
+			return "", &retriableAIError{err: err}
 		}
-		return nil, err
+		return "", err
 	}
 
 	var parsed struct {
@@ -385,13 +407,13 @@ func (c *AIClient) callOllama(ctx context.Context, systemPrompt, userPrompt stri
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("ollama decode error: %w", err)
+		return "", fmt.Errorf("ollama decode error: %w", err)
 	}
 	if strings.TrimSpace(parsed.Message.Content) == "" {
-		return nil, errors.New("ollama returned empty message content")
+		return "", errors.New("ollama returned empty message content")
 	}
 
-	return parseAIActionResponse(parsed.Message.Content)
+	return parsed.Message.Content, nil
 }
 
 func (c *AIClient) isKeyCooledDown(model, key string, now time.Time) bool {
@@ -407,7 +429,7 @@ func (c *AIClient) cooldownKey(model, key string, d time.Duration) {
 	c.geminiCoolMu.Unlock()
 }
 
-func (c *AIClient) callGeminiWithFallbacks(ctx context.Context, deepReasoning bool, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callGeminiWithFallbacks(ctx context.Context, deepReasoning bool, systemPrompt, userPrompt string) (string, error) {
 	var models []string
 	seen := make(map[string]bool)
 	addModel := func(m string) {
@@ -444,13 +466,13 @@ func (c *AIClient) callGeminiWithFallbacks(ctx context.Context, deepReasoning bo
 		lastErr = err
 		fmt.Printf("[AI] Gemini model %s failed (%v), trying next fallback...\n", m, err)
 	}
-	return nil, lastErr
+	return "", lastErr
 }
 
-func (c *AIClient) callGeminiRoundRobin(ctx context.Context, model, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callGeminiRoundRobin(ctx context.Context, model, systemPrompt, userPrompt string) (string, error) {
 	n := len(c.geminiKeys)
 	if n == 0 {
-		return nil, errors.New("no Gemini API keys configured")
+		return "", errors.New("no Gemini API keys configured")
 	}
 
 	now := time.Now()
@@ -485,7 +507,7 @@ func (c *AIClient) callGeminiRoundRobin(ctx context.Context, model, systemPrompt
 		}
 		fmt.Printf("[AI] Gemini key #%d/%d (%s) failed (%v), rotating...\n", idx+1, n, model, err)
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, lastErr
+			return "", lastErr
 		}
 	}
 
@@ -504,7 +526,7 @@ func (c *AIClient) callGeminiRoundRobin(ctx context.Context, model, systemPrompt
 	if sawRetriable && ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return "", ctx.Err()
 		case <-time.After(800 * time.Millisecond):
 		}
 		idx := int((atomic.AddUint64(&c.geminiRR, 1) - 1) % uint64(n))
@@ -517,10 +539,10 @@ func (c *AIClient) callGeminiRoundRobin(ctx context.Context, model, systemPrompt
 		lastErr = err
 	}
 
-	return nil, lastErr
+	return "", lastErr
 }
 
-func (c *AIClient) callGeminiWithKey(ctx context.Context, model, apiKey, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callGeminiWithKey(ctx context.Context, model, apiKey, systemPrompt, userPrompt string) (string, error) {
 	base := strings.TrimRight(c.geminiBaseURL, "/")
 	if base == "" {
 		base = "https://generativelanguage.googleapis.com"
@@ -556,19 +578,19 @@ func (c *AIClient) callGeminiWithKey(ctx context.Context, model, apiKey, systemP
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-goog-api-key", apiKey)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, &retriableAIError{err: err}
+		return "", &retriableAIError{err: err}
 	}
 	defer resp.Body.Close()
 
@@ -576,9 +598,9 @@ func (c *AIClient) callGeminiWithKey(ctx context.Context, model, apiKey, systemP
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("gemini HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 		if isRetriableStatus(resp.StatusCode) {
-			return nil, &retriableAIError{err: err}
+			return "", &retriableAIError{err: err}
 		}
-		return nil, err
+		return "", err
 	}
 
 	var parsed struct {
@@ -591,19 +613,19 @@ func (c *AIClient) callGeminiWithKey(ctx context.Context, model, apiKey, systemP
 		} `json:"candidates"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("gemini decode error: %w", err)
+		return "", fmt.Errorf("gemini decode error: %w", err)
 	}
 	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
-		return nil, errors.New("gemini returned empty candidates")
+		return "", errors.New("gemini returned empty candidates")
 	}
 
-	return parseAIActionResponse(parsed.Candidates[0].Content.Parts[0].Text)
+	return parsed.Candidates[0].Content.Parts[0].Text, nil
 }
 
-func (c *AIClient) callOpenRouterRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callOpenRouterRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
 	n := len(c.openrouterKeys)
 	if n == 0 {
-		return nil, errors.New("no OpenRouter API key configured")
+		return "", errors.New("no OpenRouter API key configured")
 	}
 	headers := map[string]string{
 		"HTTP-Referer": "https://flarenetmsg.onrender.com",
@@ -613,7 +635,7 @@ func (c *AIClient) callOpenRouterRoundRobin(ctx context.Context, systemPrompt, u
 	var lastErr error
 	for i := 0; i < n; i++ {
 		key := c.openrouterKeys[(start+i)%n]
-		resp, err := retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (*AIActionResponse, error) {
+		resp, err := retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (string, error) {
 			return c.callOpenAICompat(ctx, c.openrouterBaseURL, key, c.openrouterModel, headers, systemPrompt, userPrompt, true)
 		})
 		if err == nil {
@@ -621,13 +643,13 @@ func (c *AIClient) callOpenRouterRoundRobin(ctx context.Context, systemPrompt, u
 		}
 		lastErr = err
 	}
-	return nil, lastErr
+	return "", lastErr
 }
 
-func (c *AIClient) callCustomRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callCustomRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
 	nm := len(c.customModels)
 	if nm == 0 || c.customURL == "" {
-		return nil, errors.New("no custom AI URL/models configured")
+		return "", errors.New("no custom AI URL/models configured")
 	}
 
 	keys := c.customKeys
@@ -662,7 +684,7 @@ func (c *AIClient) callCustomRoundRobin(ctx context.Context, systemPrompt, userP
 			}
 			fmt.Printf("[AI] Custom model %s failed (%v), rotating...\n", model, err)
 			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return nil, lastErr
+				return "", lastErr
 			}
 		}
 	}
@@ -679,19 +701,19 @@ func (c *AIClient) callCustomRoundRobin(ctx context.Context, systemPrompt, userP
 		}
 		lastErr = err
 	}
-	return nil, lastErr
+	return "", lastErr
 }
 
-func (c *AIClient) callGroqRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callGroqRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
 	n := len(c.groqKeys)
 	if n == 0 {
-		return nil, errors.New("no Groq API key configured")
+		return "", errors.New("no Groq API key configured")
 	}
 	start := int((atomic.AddUint64(&c.groqRR, 1) - 1) % uint64(n))
 	var lastErr error
 	for i := 0; i < n; i++ {
 		key := c.groqKeys[(start+i)%n]
-		resp, err := retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (*AIActionResponse, error) {
+		resp, err := retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (string, error) {
 			return c.callOpenAICompat(ctx, c.groqBaseURL, key, c.groqModel, nil, systemPrompt, userPrompt, true)
 		})
 		if err == nil {
@@ -699,10 +721,10 @@ func (c *AIClient) callGroqRoundRobin(ctx context.Context, systemPrompt, userPro
 		}
 		lastErr = err
 	}
-	return nil, lastErr
+	return "", lastErr
 }
 
-func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, model string, extraHeaders map[string]string, systemPrompt, userPrompt string, useJSONFormat bool) (*AIActionResponse, error) {
+func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, model string, extraHeaders map[string]string, systemPrompt, userPrompt string, useJSONFormat bool) (string, error) {
 	reqBody := map[string]interface{}{
 		"model":       model,
 		"temperature": 0.35,
@@ -718,12 +740,12 @@ func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, mo
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
@@ -735,7 +757,7 @@ func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, mo
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, &retriableAIError{err: err}
+		return "", &retriableAIError{err: err}
 	}
 	defer resp.Body.Close()
 
@@ -747,9 +769,9 @@ func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, mo
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("provider (%s) HTTP %d: %s", model, resp.StatusCode, strings.TrimSpace(string(raw)))
 		if isRetriableStatus(resp.StatusCode) {
-			return nil, &retriableAIError{err: err}
+			return "", &retriableAIError{err: err}
 		}
-		return nil, err
+		return "", err
 	}
 
 	var parsed struct {
@@ -760,16 +782,16 @@ func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, mo
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("openai-compat decode error: %w", err)
+		return "", fmt.Errorf("openai-compat decode error: %w", err)
 	}
 	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
-		return nil, errors.New("provider returned empty choices")
+		return "", errors.New("provider returned empty choices")
 	}
 
-	return parseAIActionResponse(parsed.Choices[0].Message.Content)
+	return parsed.Choices[0].Message.Content, nil
 }
 
-func parseAIActionResponse(raw string) (*AIActionResponse, error) {
+func stripMarkdownJSON(raw string) string {
 	cleaned := strings.TrimSpace(raw)
 	if strings.HasPrefix(cleaned, "```") {
 		cleaned = strings.TrimPrefix(cleaned, "```json")
@@ -777,6 +799,11 @@ func parseAIActionResponse(raw string) (*AIActionResponse, error) {
 		cleaned = strings.TrimSuffix(cleaned, "```")
 		cleaned = strings.TrimSpace(cleaned)
 	}
+	return cleaned
+}
+
+func parseAIActionResponse(raw string) (*AIActionResponse, error) {
+	cleaned := stripMarkdownJSON(raw)
 
 	var out AIActionResponse
 	if err := json.Unmarshal([]byte(cleaned), &out); err != nil {
@@ -831,7 +858,15 @@ Scheduling & Task Capabilities:
 - Use "alter_item" to modify any existing schedule/reminder/task/note.
 - Use "delete_item" (or "cancel_reminder" / "delete_task" / "delete_note") to remove items by id or title_match.
 - Use "mute_item", "unmute_item", "mute_all", and "unmute_all" for mutes and Focus/DND mode.
-- Read-Only Main Account Monitor: you can see recent messages captured from the user's read-only Main Account ("Bhuvi") in <main_account_inbox> (never claim to send messages from Bhuvi; all alerts/reminders go through WingMan). You can also add/remove alert rules with "add_alert_rule" ("item_type": "KEYWORD|SENDER|GROUP|ALL_DM", "title_match": "pattern", "status": "ALERT|ALERT_AND_REMIND", "minutes": 15) and "delete_alert_rule" ("id").
+- Read-Only Main Account Monitor & Conversation Access:
+  * You can read conversations and labeled chats/groups from the user's Main Account ("Bhuvi") in <main_account_chats> and <main_account_inbox> at any time (never claim to send messages from Bhuvi).
+  * You can add/remove alert rules with "add_alert_rule" ("item_type": "KEYWORD|SENDER|GROUP|ALL_DM", "title_match": "pattern", "status": "ALERT|ALERT_AND_REMIND", "minutes": 15) and "delete_alert_rule" ("id").
+  * You can label or categorize any Main Account chat/group with "set_chat_label" ("title_match": "chat name, phone, or JID", "item_type": "Client|Partner|Team|Project|Personal|Finance|Lead|Support", "priority": "HIGH|MEDIUM|LOW", "tags": "comma, tags", "content": "1-sentence summary").
+  * You can automatically classify & label Main Account chats/groups from their previous conversation history using "auto_label_chats" ("title_match": "optional specific chat name, or leave empty for all unlabeled chats").
+- Outbound Messaging via WingMan (MANDATORY USER APPROVAL):
+  * You can draft/propose sending a WhatsApp message to ANY contact, phone number, or group FROM the WingMan account (NEVER from Bhuvi) using "propose_outbound_message" ("phone": "target phone or JID, optional if title_match resolves a contact/group from <main_account_chats>", "title_match": "optional contact or group name", "title": "Recipient Display Name", "content": "exact message text to send", "reason": "short purpose").
+  * NEVER claim a third-party message was already sent when emitting "propose_outbound_message" — always state clearly that it is queued for approval and instruct the user to reply *approve* (or *approve #<id>*) to send, or *reject* to cancel.
+  * If a recipient's phone/JID is missing or ambiguous, ask the user for the phone number first instead of guessing.
 
 You MUST respond with valid JSON matching this schema:
 {
@@ -853,6 +888,10 @@ You MUST respond with valid JSON matching this schema:
     // {"type": "delete_item", "target": "reminder|task|note", "id": 12, "title_match": "optional"}
     // {"type": "clear_all_reminders"}
     // {"type": "dismiss_active_reminders"}
+    // Main Account Chat Labeling & Outbound Message Proposal (Requires User Approval):
+    // {"type": "set_chat_label", "title_match": "chat name/phone/JID", "item_type": "Client|Partner|Team|Project|Personal|Finance|Lead|Support", "priority": "HIGH|MEDIUM|LOW", "tags": "tag1, tag2", "content": "1-sentence summary"}
+    // {"type": "auto_label_chats", "title_match": "optional chat name or empty for all unlabeled"}
+    // {"type": "propose_outbound_message", "phone": "optional phone or JID", "title_match": "contact or group name", "title": "Recipient Name", "content": "exact message to send via WingMan", "reason": "purpose"}
     // Mute:
     // {"type": "mute_item", "target": "reminder|task", "id": 12, "title_match": "optional", "mute_from": "YYYY-MM-DD HH:MM", "mute_to": "YYYY-MM-DD HH:MM", "minutes": 0}
     // {"type": "unmute_item", "target": "reminder|task", "id": 12, "title_match": "optional"}
@@ -1017,6 +1056,27 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 		b.WriteString("</recalled_memory>\n\n")
 	}
 
+	if !p.OmitState && len(p.ChatDirectory) > 0 {
+		b.WriteString("<main_account_chats>\n")
+		for _, ch := range p.ChatDirectory {
+			lbl := ch.Label
+			if lbl == "" {
+				lbl = "Unlabeled"
+			}
+			sum := ""
+			if ch.Summary != "" {
+				sum = " — " + ch.Summary
+			}
+			name := ch.ChatName
+			if name == "" {
+				name = ch.ChatJID
+			}
+			fmt.Fprintf(&b, "  - [%s | %s | %s | %d msgs] %s (jid=%s)%s\n",
+				ch.ChatType, lbl, ch.Priority, ch.MessageCount, name, ch.ChatJID, sum)
+		}
+		b.WriteString("</main_account_chats>\n\n")
+	}
+
 	if !p.OmitState && len(p.RecentInbox) > 0 {
 		b.WriteString("<main_account_inbox>\n")
 		for _, m := range p.RecentInbox {
@@ -1028,12 +1088,26 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 			}
 			scope := "DM"
 			if m.IsGroup {
-				scope = "Group"
+				if m.ChatName != "" {
+					scope = "Group:" + m.ChatName
+				} else {
+					scope = "Group:" + m.ChatJID
+				}
+			} else if m.ChatName != "" && m.ChatName != m.SenderName {
+				scope = "DM:" + m.ChatName
 			}
-			fmt.Fprintf(&b, "  - inbox#%d [%s %s] %s (%s): %q\n",
+			fmt.Fprintf(&b, "  - inbox#%d [%s | %s] %s (%s): %q\n",
 				m.ID, m.InstanceName, scope, who, m.Timestamp.In(loc).Format("01-02 15:04"), m.Body)
 		}
 		b.WriteString("</main_account_inbox>\n\n")
+	}
+
+	if !p.OmitState && len(p.PendingSends) > 0 {
+		b.WriteString("<pending_outbound_approvals>\n")
+		for _, ps := range p.PendingSends {
+			fmt.Fprintf(&b, "  - #send-%d to=%s (%s): %q\n", ps.ID, ps.RecipientLabel, ps.Target, ps.Message)
+		}
+		b.WriteString("</pending_outbound_approvals>\n\n")
 	}
 
 	if !p.OmitState && strings.TrimSpace(p.SessionSummary) != "" {

@@ -1388,3 +1388,136 @@ func TestMonitorIgnoresOwnWingManAlertsNoLoop(t *testing.T) {
 		t.Fatalf("did not expect real external sender to be ignored")
 	}
 }
+
+func TestMainAccountConversationsLabelsAndMandatorySendApproval(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "convo_labels_approval.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	aStore, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+	mStore, err := NewMonitorStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewMonitorStore failed: %v", err)
+	}
+
+	// Mock AI server for auto-labeling chats from prior conversation
+	labelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"label\":\"Team\",\"priority\":\"HIGH\",\"tags\":\"engineering, deploy\",\"summary\":\"Engineering deployment & sprint coordination group\"}"}]}}]}`))
+	}))
+	defer labelSrv.Close()
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	svc := NewAssistantService(im, aStore, AssistantConfig{
+		AllowedPhones: []string{"919360406137"},
+		AIProvider:    "gemini",
+		GeminiAPIKeys: []string{"test-key"},
+		GeminiModel:   "gemini-3.5-flash-lite",
+		Location:      loc,
+	})
+	svc.ai.geminiBaseURL = labelSrv.URL
+	mon := NewMonitorService(mStore, NewInboxHub(), im, svc)
+	im.monitor = mon
+	svc.SetMonitor(mon)
+	im.EnsureReadOnlyInstance("Bhuvi", "ro-key")
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Seed Main Account conversations: 1 group (R-CRQ) and 1 DM (Priyal)
+	_, _, _ = mStore.SaveInboxMessage(ctx, InboxMessage{
+		InstanceName: "Bhuvi", MessageID: "g1", ChatJID: "120363406485985417@g.us", ChatName: "R-CRQ™",
+		SenderPhone: "919111111111", SenderName: "Gokul", IsGroup: true, MessageType: "text",
+		Body: "Deploy build pushed to staging", Timestamp: now.Add(-10 * time.Minute),
+	})
+	_, _, _ = mStore.SaveInboxMessage(ctx, InboxMessage{
+		InstanceName: "Bhuvi", MessageID: "g2", ChatJID: "120363406485985417@g.us", ChatName: "R-CRQ™",
+		SenderPhone: "919222222222", SenderName: "Kamal", IsGroup: true, MessageType: "text",
+		Body: "Check the CI logs before prod", Timestamp: now.Add(-8 * time.Minute),
+	})
+	_, _, _ = mStore.SaveInboxMessage(ctx, InboxMessage{
+		InstanceName: "Bhuvi", MessageID: "d1", ChatJID: "919876543210@s.whatsapp.net", ChatName: "Priyal",
+		SenderPhone: "919876543210", SenderName: "Priyal", IsGroup: false, MessageType: "text",
+		Body: "Can we finalize the CybeRisk security audit scope?", Timestamp: now.Add(-5 * time.Minute),
+	})
+
+	// 1. Read conversation by group name at any time
+	convo, chatMeta, err := mStore.GetChatConversation(ctx, "Bhuvi", "R-CRQ", 10)
+	if err != nil || chatMeta == nil || len(convo) != 2 || convo[0].Body != "Deploy build pushed to staging" {
+		t.Fatalf("expected R-CRQ conversation thread, got len=%d meta=%#v err=%v", len(convo), chatMeta, err)
+	}
+
+	// 2. Auto-label chats based on previous conversation
+	labeled, err := mon.AutoLabelChats(ctx, "Bhuvi", "R-CRQ", 5)
+	if err != nil || len(labeled) != 1 || labeled[0].Label != "Team" || labeled[0].Priority != "HIGH" {
+		t.Fatalf("expected auto-label Team/HIGH for R-CRQ, got %#v (err=%v)", labeled, err)
+	}
+
+	// Manual set_chat_label action via WingMan
+	labelReceipts := svc.applyActions(ctx, "919360406137", now.In(loc), nil, nil, nil, []AIAction{
+		{Type: "set_chat_label", TitleMatch: "Priyal", ItemType: "Client", Priority: "HIGH", Tags: "cyberisk, audit", Content: "Security audit client contact"},
+	})
+	if len(labelReceipts) != 1 || !strings.Contains(labelReceipts[0], "Client") {
+		t.Fatalf("unexpected set_chat_label receipts: %#v", labelReceipts)
+	}
+
+	// Verify prompt exposes both <main_account_chats> and <main_account_inbox>
+	chatsDir, _ := mStore.ListChatLabels(ctx, "Bhuvi", "", 20)
+	prompt := buildAssistantUserPrompt(AIContextPayload{
+		NowLocal:      "2026-12-23 18:10:00 +05:30 (Wednesday)",
+		Timezone:      "Asia/Kolkata",
+		UserMessage:   "What did Priyal say?",
+		ChatDirectory: chatsDir,
+		RecentInbox:   convo,
+	}, loc)
+	for _, want := range []string{"<main_account_chats>", "[GROUP | Team | HIGH", "R-CRQ™", "<main_account_inbox>", "Deploy build pushed to staging"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing %q in prompt:\n%s", want, prompt)
+		}
+	}
+
+	// 3. Propose outbound message -> resolves Priyal -> requires mandatory user approval
+	propReceipts := svc.applyActions(ctx, "919360406137", now.In(loc), nil, nil, nil, []AIAction{
+		{Type: "propose_outbound_message", TitleMatch: "Priyal", Content: "Hi Priyal, let's lock the CybeRisk audit scope tomorrow at 11 AM.", Reason: "Schedule confirmation"},
+	})
+	if len(propReceipts) != 1 || !strings.Contains(propReceipts[0], "Approval required") || !strings.Contains(propReceipts[0], "919876543210") {
+		t.Fatalf("unexpected propose_outbound_message receipts: %#v", propReceipts)
+	}
+
+	// Plain "ok" must NOT accidentally send third-party message!
+	if _, handled := svc.tryHandlePendingSendApproval(ctx, nil, "919360406137", "ok"); handled {
+		t.Fatalf("plain 'ok' must never approve a third-party outbound message")
+	}
+
+	// Explicit reject cancels pending #1
+	rejReply, handled := svc.tryHandlePendingSendApproval(ctx, nil, "919360406137", "reject #1")
+	if !handled || !strings.Contains(rejReply, "Cancelled") {
+		t.Fatalf("expected reject #1 to cancel pending message, got handled=%v reply=%q", handled, rejReply)
+	}
+
+	// Explicit approve #2 passes approval gate (and refuses read-only Bhuvi since WingMan isn't connected in unit test)
+	ps2, err := mStore.CreatePendingSend(ctx, "919360406137", "919876543210", "Priyal", "Confirmed for 11 AM.", "Follow-up")
+	if err != nil || ps2.ID != 2 {
+		t.Fatalf("CreatePendingSend 2 failed: %#v err=%v", ps2, err)
+	}
+	appReply, handled := svc.tryHandlePendingSendApproval(ctx, nil, "919360406137", "approve #2")
+	if !handled || !strings.Contains(appReply, "WingMan sender instance is not connected") {
+		t.Fatalf("expected approve #2 to reach WingMan sender guard, got handled=%v reply=%q", handled, appReply)
+	}
+
+	// MCP send_wingman_alert refuses third-party numbers without propose_wingman_message approval
+	mcpSvc := &MCPService{monitorStore: mStore, assistantStore: aStore, im: im, assistant: svc, defaultInst: "Bhuvi"}
+	alertRes, isErr := mcpSvc.executeTool(ctx, "send_wingman_alert", map[string]interface{}{"phone": "919876543210", "message": "unapproved"}, false)
+	if !isErr || !strings.Contains(alertRes, "propose_wingman_message") {
+		t.Fatalf("expected send_wingman_alert to block third-party send without approval, got isErr=%v res=%q", isErr, alertRes)
+	}
+}
