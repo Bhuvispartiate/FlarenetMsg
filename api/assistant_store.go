@@ -49,8 +49,12 @@ type Task struct {
 type Note struct {
 	ID          int64
 	SenderPhone string
+	NoteType    string // PROJECT, PERSON, DECISION, PREFERENCE, IDEA, RULE, FACT
+	Title       string
+	Tags        string
 	Content     string
 	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 type DNDWindow struct {
@@ -178,6 +182,18 @@ func (s *AssistantStore) migrate() error {
 	}
 	for _, col := range taskCols {
 		if err := s.ensureColumn("ai_tasks", col[0], col[1]); err != nil {
+			return err
+		}
+	}
+
+	noteCols := [][2]string{
+		{"note_type", "VARCHAR(32) NOT NULL DEFAULT 'FACT'"},
+		{"title", "VARCHAR(160) NOT NULL DEFAULT ''"},
+		{"tags", "TEXT NOT NULL DEFAULT ''"},
+		{"updated_at", "TIMESTAMP"},
+	}
+	for _, col := range noteCols {
+		if err := s.ensureColumn("ai_notes", col[0], col[1]); err != nil {
 			return err
 		}
 	}
@@ -1195,24 +1211,128 @@ func (s *AssistantStore) DeleteTask(ctx context.Context, phone string, id int64)
 	return nil
 }
 
+func normalizeNoteType(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "PROJECT", "CLIENT", "WORK":
+		return "PROJECT"
+	case "PERSON", "PEOPLE", "CONTACT", "TEAM":
+		return "PERSON"
+	case "DECISION", "AGREEMENT":
+		return "DECISION"
+	case "PREFERENCE", "PREF", "HABIT", "STYLE":
+		return "PREFERENCE"
+	case "IDEA", "BRAINSTORM", "CONCEPT":
+		return "IDEA"
+	case "RULE", "GUIDELINE", "POLICY":
+		return "RULE"
+	default:
+		return "FACT"
+	}
+}
+
+func normalizeTags(raw string) string {
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]bool)
+	var clean []string
+	for _, p := range parts {
+		t := strings.ToLower(strings.TrimSpace(p))
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		clean = append(clean, t)
+	}
+	return strings.Join(clean, ", ")
+}
+
+func scanNote(scanner interface{ Scan(dest ...interface{}) error }) (Note, error) {
+	var n Note
+	var upd sql.NullTime
+	err := scanner.Scan(&n.ID, &n.SenderPhone, &n.NoteType, &n.Title, &n.Tags, &n.Content, &n.CreatedAt, &upd)
+	if err != nil {
+		return n, err
+	}
+	n.NoteType = normalizeNoteType(n.NoteType)
+	if upd.Valid {
+		n.UpdatedAt = upd.Time
+	} else {
+		n.UpdatedAt = n.CreatedAt
+	}
+	return n, nil
+}
+
 func (s *AssistantStore) AddNote(ctx context.Context, phone, content string) (int64, error) {
-	var id int64
-	err := s.db.QueryRowContext(ctx,
-		`INSERT INTO ai_notes (sender_phone, content) VALUES ($1, $2) RETURNING id`,
-		phone, strings.TrimSpace(content),
-	).Scan(&id)
+	id, _, err := s.UpsertMemoryNote(ctx, phone, "FACT", "", "", content)
 	return id, err
 }
 
-func (s *AssistantStore) UpdateNote(ctx context.Context, phone string, id int64, content string) error {
-	trimmed := strings.TrimSpace(content)
-	if id <= 0 || trimmed == "" {
-		return fmt.Errorf("note id and content are required")
+// UpsertMemoryNote stores an OKF-structured memory entry. When a non-empty title matches
+// an existing entry for the same sender, it updates that entry in-place instead of duplicating.
+func (s *AssistantStore) UpsertMemoryNote(ctx context.Context, phone, noteType, title, tags, content string) (int64, bool, error) {
+	trimmedContent := strings.TrimSpace(content)
+	if trimmedContent == "" {
+		return 0, false, fmt.Errorf("note content is required")
 	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE ai_notes SET content = $1 WHERE id = $2 AND sender_phone = $3`,
-		trimmed, id, phone,
-	)
+	nt := normalizeNoteType(noteType)
+	trimmedTitle := strings.TrimSpace(title)
+	cleanTags := normalizeTags(tags)
+	now := time.Now().UTC()
+
+	if trimmedTitle != "" {
+		var existingID int64
+		err := s.db.QueryRowContext(ctx,
+			`SELECT id FROM ai_notes WHERE sender_phone = $1 AND LOWER(title) = LOWER($2) ORDER BY id DESC LIMIT 1`,
+			phone, trimmedTitle,
+		).Scan(&existingID)
+		if err == nil && existingID > 0 {
+			if err := s.UpdateMemoryNote(ctx, phone, existingID, nt, "", cleanTags, trimmedContent); err == nil {
+				return existingID, true, nil
+			}
+		}
+	}
+
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`INSERT INTO ai_notes (sender_phone, note_type, title, tags, content, updated_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+		phone, nt, trimmedTitle, cleanTags, trimmedContent, now,
+	).Scan(&id)
+	return id, false, err
+}
+
+func (s *AssistantStore) UpdateNote(ctx context.Context, phone string, id int64, content string) error {
+	return s.UpdateMemoryNote(ctx, phone, id, "", "", "", content)
+}
+
+func (s *AssistantStore) UpdateMemoryNote(ctx context.Context, phone string, id int64, noteType, title, tags, content string) error {
+	if id <= 0 {
+		return fmt.Errorf("note id is required")
+	}
+	var sets []string
+	var args []interface{}
+	add := func(col string, val interface{}) {
+		args = append(args, val)
+		sets = append(sets, fmt.Sprintf("%s = $%d", col, len(args)))
+	}
+	if strings.TrimSpace(noteType) != "" {
+		add("note_type", normalizeNoteType(noteType))
+	}
+	if strings.TrimSpace(title) != "" {
+		add("title", strings.TrimSpace(title))
+	}
+	if strings.TrimSpace(tags) != "" {
+		add("tags", normalizeTags(tags))
+	}
+	if strings.TrimSpace(content) != "" {
+		add("content", strings.TrimSpace(content))
+	}
+	if len(sets) == 0 {
+		return fmt.Errorf("at least one field is required to update note")
+	}
+	add("updated_at", time.Now().UTC())
+	args = append(args, id, phone)
+	query := fmt.Sprintf(`UPDATE ai_notes SET %s WHERE id = $%d AND sender_phone = $%d`,
+		strings.Join(sets, ", "), len(args)-1, len(args))
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -1225,7 +1345,9 @@ func (s *AssistantStore) UpdateNote(ctx context.Context, phone string, id int64,
 
 func (s *AssistantStore) ListRecentNotes(ctx context.Context, phone string, limit int) ([]Note, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, sender_phone, content, created_at FROM ai_notes WHERE sender_phone = $1 ORDER BY id DESC LIMIT $2`,
+		`SELECT id, sender_phone, note_type, title, tags, content, created_at, updated_at
+		 FROM ai_notes WHERE sender_phone = $1
+		 ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT $2`,
 		phone, limit,
 	)
 	if err != nil {
@@ -1235,12 +1357,65 @@ func (s *AssistantStore) ListRecentNotes(ctx context.Context, phone string, limi
 
 	var out []Note
 	for rows.Next() {
-		var n Note
-		if err := rows.Scan(&n.ID, &n.SenderPhone, &n.Content, &n.CreatedAt); err == nil {
+		if n, err := scanNote(rows); err == nil {
 			out = append(out, n)
 		}
 	}
 	return out, rows.Err()
+}
+
+// ListMemoryIndex returns lightweight OKF concept metadata (without full body) so the assistant
+// stays aware of all saved topics, people, projects, and decisions at minimal token cost.
+func (s *AssistantStore) ListMemoryIndex(ctx context.Context, phone string, limit int) ([]Note, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, sender_phone, note_type, title, tags, content, created_at, updated_at
+		 FROM ai_notes WHERE sender_phone = $1
+		 ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT $2`,
+		phone, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Note
+	for rows.Next() {
+		if n, err := scanNote(rows); err == nil {
+			if n.Title == "" {
+				// Derive a compact 1-line summary for untitled legacy notes.
+				summary := strings.TrimSpace(n.Content)
+				if len(summary) > 64 {
+					summary = strings.TrimSpace(summary[:64]) + "…"
+				}
+				n.Title = summary
+			}
+			n.Content = ""
+			out = append(out, n)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *AssistantStore) GetSessionSummary(ctx context.Context, phone string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM ai_meta WHERE key = $1`, "summary:"+phone).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return strings.TrimSpace(val), err
+}
+
+func (s *AssistantStore) SetSessionSummary(ctx context.Context, phone, summary string) error {
+	trimmed := strings.TrimSpace(summary)
+	if trimmed == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO ai_meta (key, value, updated_at) VALUES ($1, $2, $3)
+		 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+		"summary:"+phone, trimmed, time.Now().UTC(),
+	)
+	return err
 }
 
 func (s *AssistantStore) DeleteNote(ctx context.Context, phone string, id int64) error {
@@ -1302,7 +1477,9 @@ func (s *AssistantStore) RecallRelevantMemory(ctx context.Context, phone, query 
 	var matchedNotes []Note
 	if maxNotes > 0 {
 		rows, err := s.db.QueryContext(ctx,
-			`SELECT id, sender_phone, content, created_at FROM ai_notes WHERE sender_phone = $1 ORDER BY id DESC LIMIT 250`,
+			`SELECT id, sender_phone, note_type, title, tags, content, created_at, updated_at
+			 FROM ai_notes WHERE sender_phone = $1
+			 ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 250`,
 			phone,
 		)
 		if err == nil {
@@ -1312,17 +1489,25 @@ func (s *AssistantStore) RecallRelevantMemory(ctx context.Context, phone, query 
 			}
 			var scored []scoredNote
 			for rows.Next() {
-				var n Note
-				if err := rows.Scan(&n.ID, &n.SenderPhone, &n.Content, &n.CreatedAt); err != nil {
+				n, err := scanNote(rows)
+				if err != nil {
 					continue
 				}
 				if excludeNoteIDs != nil && excludeNoteIDs[n.ID] {
 					continue
 				}
-				lower := strings.ToLower(n.Content)
+				lowerTitle := strings.ToLower(n.Title)
+				lowerTags := strings.ToLower(n.Tags)
+				lowerContent := strings.ToLower(n.Content)
 				score := 0
 				for _, kw := range keywords {
-					if strings.Contains(lower, kw) {
+					if strings.Contains(lowerTitle, kw) {
+						score += 3
+					}
+					if strings.Contains(lowerTags, kw) {
+						score += 2
+					}
+					if strings.Contains(lowerContent, kw) {
 						score++
 					}
 				}
@@ -1439,7 +1624,10 @@ func (s *AssistantStore) SearchItems(ctx context.Context, phone, query string) (
 	}
 	var mn []Note
 	for _, n := range notes {
-		if strings.Contains(strings.ToLower(n.Content), q) {
+		if strings.Contains(strings.ToLower(n.Content), q) ||
+			strings.Contains(strings.ToLower(n.Title), q) ||
+			strings.Contains(strings.ToLower(n.Tags), q) ||
+			strings.Contains(strings.ToLower(n.NoteType), q) {
 			mn = append(mn, n)
 		}
 	}

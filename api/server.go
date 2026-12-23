@@ -592,10 +592,11 @@ func buildHealthHandler(startTime time.Time, im *InstanceManager, assistant *Ass
 		}
 		if assistant != nil && assistant.ai != nil {
 			aiInfo = gin.H{
-				"configured":     assistant.ai.IsConfigured(),
-				"provider_order": assistant.ai.providerOrder(),
-				"gemini_keys":    assistant.ai.GeminiKeyCount(),
-				"gemini_model":   assistant.ai.geminiModel,
+				"configured":             assistant.ai.IsConfigured(),
+				"provider_order":         assistant.ai.providerOrder(),
+				"gemini_keys":            assistant.ai.GeminiKeyCount(),
+				"gemini_model":           assistant.ai.geminiModel,
+				"gemini_reasoning_model": assistant.ai.GeminiReasoningModel(),
 			}
 		}
 

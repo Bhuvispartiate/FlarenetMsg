@@ -37,10 +37,11 @@ type AssistantConfig struct {
 	AIProvider         string
 	OllamaURL          string
 	OllamaModel        string
-	GeminiAPIKeys      []string
-	GeminiModel        string
-	GroqAPIKey         string
-	GroqModel          string
+	GeminiAPIKeys        []string
+	GeminiModel          string
+	GeminiReasoningModel string
+	GroqAPIKey           string
+	GroqModel            string
 }
 
 func LoadAssistantConfigFromEnv() AssistantConfig {
@@ -65,24 +66,30 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 
 	allowedList, allowedSet := parseAllowedPhones(os.Getenv("ALLOWED_SENDER_PHONES"))
 
+	reasoningModel := strings.TrimSpace(os.Getenv("GEMINI_REASONING_MODEL"))
+	if reasoningModel == "" {
+		reasoningModel = "gemini-3.5-flash"
+	}
+
 	return AssistantConfig{
-		AllowedPhones:  allowedList,
-		AllowedSet:     allowedSet,
-		InstanceName:   strings.TrimSpace(os.Getenv("ASSISTANT_INSTANCE_NAME")),
-		TimezoneName:   tzName,
-		Location:       loc,
-		BriefingHour:   bHour,
-		BriefingMinute: bMin,
-		SystemPersona:  strings.TrimSpace(os.Getenv("ASSISTANT_SYSTEM_PROMPT")),
-		SkillFile:      strings.TrimSpace(os.Getenv("ASSISTANT_SKILL_FILE")),
-		Debounce:       debounce,
-		AIProvider:     strings.TrimSpace(os.Getenv("AI_PROVIDER")),
-		OllamaURL:      strings.TrimSpace(os.Getenv("OLLAMA_URL")),
-		OllamaModel:    strings.TrimSpace(os.Getenv("OLLAMA_MODEL")),
-		GeminiAPIKeys:  parseAPIKeyList(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:    strings.TrimSpace(os.Getenv("GEMINI_MODEL")),
-		GroqAPIKey:     strings.TrimSpace(os.Getenv("GROQ_API_KEY")),
-		GroqModel:      strings.TrimSpace(os.Getenv("GROQ_MODEL")),
+		AllowedPhones:        allowedList,
+		AllowedSet:           allowedSet,
+		InstanceName:         strings.TrimSpace(os.Getenv("ASSISTANT_INSTANCE_NAME")),
+		TimezoneName:         tzName,
+		Location:             loc,
+		BriefingHour:         bHour,
+		BriefingMinute:       bMin,
+		SystemPersona:        strings.TrimSpace(os.Getenv("ASSISTANT_SYSTEM_PROMPT")),
+		SkillFile:            strings.TrimSpace(os.Getenv("ASSISTANT_SKILL_FILE")),
+		Debounce:             debounce,
+		AIProvider:           strings.TrimSpace(os.Getenv("AI_PROVIDER")),
+		OllamaURL:            strings.TrimSpace(os.Getenv("OLLAMA_URL")),
+		OllamaModel:          strings.TrimSpace(os.Getenv("OLLAMA_MODEL")),
+		GeminiAPIKeys:        parseAPIKeyList(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:          strings.TrimSpace(os.Getenv("GEMINI_MODEL")),
+		GeminiReasoningModel: reasoningModel,
+		GroqAPIKey:           strings.TrimSpace(os.Getenv("GROQ_API_KEY")),
+		GroqModel:            strings.TrimSpace(os.Getenv("GROQ_MODEL")),
 	}
 }
 
@@ -141,6 +148,9 @@ type AssistantService struct {
 
 func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg AssistantConfig) *AssistantService {
 	ai := NewAIClient(cfg.AIProvider, cfg.OllamaURL, cfg.OllamaModel, cfg.GeminiAPIKeys, cfg.GeminiModel, cfg.GroqAPIKey, cfg.GroqModel, cfg.Location)
+	if cfg.GeminiReasoningModel != "" {
+		ai.SetGeminiReasoningModel(cfg.GeminiReasoningModel)
+	}
 	if len(cfg.AllowedPhones) == 0 {
 		fmt.Println("[AI] WARN: ALLOWED_SENDER_PHONES is empty — incoming messages will not trigger AI replies.")
 	} else {
@@ -150,8 +160,8 @@ func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg Assista
 	if !ai.IsConfigured() {
 		fmt.Println("[AI] WARN: No GEMINI_API_KEYS, GROQ_API_KEY, or OLLAMA_URL configured yet.")
 	} else {
-		fmt.Printf("[AI] Provider order: %v (gemini_keys=%d, gemini_model=%s, ollama=%s)\n",
-			ai.providerOrder(), ai.GeminiKeyCount(), cfg.GeminiModel, cfg.OllamaModel)
+		fmt.Printf("[AI] Provider order: %v (gemini_keys=%d, fast_model=%s, reasoning_model=%s, ollama=%s)\n",
+			ai.providerOrder(), ai.GeminiKeyCount(), cfg.GeminiModel, cfg.GeminiReasoningModel, cfg.OllamaModel)
 	}
 
 	svc := &AssistantService{
@@ -438,7 +448,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	if err != nil {
 		fmt.Printf("[AI] Tasks load warning: %v\n", err)
 	}
-	notes, err := a.store.ListRecentNotes(ctx, phone, 25)
+	notes, err := a.store.ListRecentNotes(ctx, phone, 15)
 	if err != nil {
 		fmt.Printf("[AI] Notes load warning: %v\n", err)
 	}
@@ -455,8 +465,11 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 
 	fmt.Printf("[AI] Processing message from %s via instance '%s'...\n", phone, wm.instanceName)
 	omitState := isCasualSocialMessage(userText)
+	deepReasoning := !omitState && requiresDeepReasoning(userText)
 	var recalledNotes []Note
 	var recalledHistory []ChatMessage
+	var memoryIndex []Note
+	var sessionSummary string
 	if !omitState {
 		excludeIDs := make(map[int64]bool, len(notes))
 		for _, n := range notes {
@@ -466,6 +479,8 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		if err != nil {
 			fmt.Printf("[AI] Memory recall warning: %v\n", err)
 		}
+		memoryIndex, _ = a.store.ListMemoryIndex(ctx, phone, 60)
+		sessionSummary, _ = a.store.GetSessionSummary(ctx, phone)
 	}
 
 	payload := AIContextPayload{
@@ -473,10 +488,13 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		Timezone:        a.cfg.TimezoneName,
 		UserMessage:     userText,
 		OmitState:       omitState,
+		DeepReasoning:   deepReasoning,
+		SessionSummary:  sessionSummary,
 		History:         history,
 		RecalledHistory: recalledHistory,
 		Reminders:       reminders,
 		OpenTasks:       tasks,
+		MemoryIndex:     memoryIndex,
 		RecentNotes:     notes,
 		RecalledNotes:   recalledNotes,
 		SkillMarkdown:   a.loadSkillMarkdown(),
@@ -497,7 +515,14 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		}
 	}
 
-	receipts := a.applyActions(ctx, phone, nowLocal, reminders, tasks, notes, res.Actions)
+	allNotes := make([]Note, 0, len(notes)+len(recalledNotes)+len(memoryIndex))
+	allNotes = append(allNotes, notes...)
+	allNotes = append(allNotes, recalledNotes...)
+	allNotes = append(allNotes, memoryIndex...)
+	receipts := a.applyActions(ctx, phone, nowLocal, reminders, tasks, allNotes, res.Actions)
+	if res.SessionSummary != "" {
+		_ = a.store.SetSessionSummary(ctx, phone, res.SessionSummary)
+	}
 	if len(res.Actions) == 0 && strings.HasSuffix(strings.TrimSpace(res.Reply), ":") {
 		includeUpcoming := !strings.Contains(strings.ToLower(userText), "today")
 		res.Reply = formatScheduleSummary(nowLocal, reminders, tasks, notes, a.cfg.Location, includeUpcoming)
@@ -681,7 +706,7 @@ func resolveTargetNoteID(act AIAction, notes []Note) int64 {
 	}
 	if needle != "" {
 		for _, n := range notes {
-			if strings.Contains(strings.ToLower(n.Content), needle) {
+			if strings.Contains(strings.ToLower(n.Title), needle) || strings.Contains(strings.ToLower(n.Content), needle) {
 				return n.ID
 			}
 		}
@@ -764,11 +789,8 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 			if target == "note" {
 				noteID := resolveTargetNoteID(act, recentNotes)
 				newContent := strings.TrimSpace(act.Content)
-				if newContent == "" {
-					newContent = strings.TrimSpace(act.Title)
-				}
-				if noteID > 0 && newContent != "" {
-					if err := a.store.UpdateNote(ctx, phone, noteID, newContent); err == nil {
+				if noteID > 0 && (newContent != "" || strings.TrimSpace(act.Title) != "" || strings.TrimSpace(act.Tags) != "" || strings.TrimSpace(act.NoteType) != "") {
+					if err := a.store.UpdateMemoryNote(ctx, phone, noteID, act.NoteType, act.Title, act.Tags, newContent); err == nil {
 						receipts = append(receipts, fmt.Sprintf("✓ _Updated memory #%d_", noteID))
 					}
 				}
@@ -995,19 +1017,20 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 
 		case "add_note":
 			if strings.TrimSpace(act.Content) != "" {
-				if id, err := a.store.AddNote(ctx, phone, act.Content); err == nil {
-					receipts = append(receipts, fmt.Sprintf("✓ _Saved to memory (#%d)_", id))
+				if id, updated, err := a.store.UpsertMemoryNote(ctx, phone, act.NoteType, act.Title, act.Tags, act.Content); err == nil {
+					if updated {
+						receipts = append(receipts, fmt.Sprintf("✓ _Updated memory (#%d)_", id))
+					} else {
+						receipts = append(receipts, fmt.Sprintf("✓ _Saved to memory (#%d)_", id))
+					}
 				}
 			}
 
 		case "update_note":
 			noteID := resolveTargetNoteID(act, recentNotes)
 			newContent := strings.TrimSpace(act.Content)
-			if newContent == "" {
-				newContent = strings.TrimSpace(act.Title)
-			}
-			if noteID > 0 && newContent != "" {
-				if err := a.store.UpdateNote(ctx, phone, noteID, newContent); err == nil {
+			if noteID > 0 && (newContent != "" || strings.TrimSpace(act.Title) != "" || strings.TrimSpace(act.Tags) != "" || strings.TrimSpace(act.NoteType) != "") {
+				if err := a.store.UpdateMemoryNote(ctx, phone, noteID, act.NoteType, act.Title, act.Tags, newContent); err == nil {
 					receipts = append(receipts, fmt.Sprintf("✓ _Updated memory #%d_", noteID))
 				}
 			}
@@ -1377,6 +1400,48 @@ func isCasualSocialMessage(text string) bool {
 	return casualPhrases[cleaned] || casualPhrases[collapsed]
 }
 
+// requiresDeepReasoning acts as a fast local System-1 router:
+// simple scheduling/reminder/mute commands run on the fast Flash-Lite model,
+// while discussions, planning, drafting, recall, and open questions route to the deeper reasoning model.
+func requiresDeepReasoning(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	padded := " " + lower + " "
+
+	simplePrefixes := []string{
+		"remind me ", "schedule ", "add task", "set reminder", "snooze ", "mute ", "unmute ", "delete ", "remove ", "cancel ",
+	}
+	isSimpleSchedule := false
+	for _, p := range simplePrefixes {
+		if strings.HasPrefix(lower, p) {
+			isSimpleSchedule = true
+			break
+		}
+	}
+	if isSimpleSchedule && len(trimmed) < 110 && !strings.Contains(trimmed, "?") {
+		return false
+	}
+
+	if len(trimmed) >= 100 || strings.Contains(trimmed, "?") || strings.Contains(trimmed, "\n") {
+		return true
+	}
+
+	deepCues := []string{
+		" why ", " how ", " should ", " compare ", " explain ", " brainstorm", " strategy",
+		" advice", " recommend", " opinion", " think ", " draft ", " prep ", " prepare ",
+		" summarize", " summary", " remember", " recall", " discussed", " idea", " plan ",
+	}
+	for _, cue := range deepCues {
+		if strings.Contains(padded, cue) {
+			return true
+		}
+	}
+	return !isSimpleSchedule && len(strings.Fields(trimmed)) >= 6
+}
+
 func isScheduleOrListQuery(text string) bool {
 	u := strings.ToLower(strings.TrimSpace(text))
 	if u == "" || len(u) > 80 {
@@ -1527,7 +1592,11 @@ func formatScheduleSections(nowLocal time.Time, reminders []Reminder, tasks []Ta
 	if len(notes) > 0 {
 		b.WriteString("\n*Recent Notes:*\n")
 		for _, n := range notes {
-			fmt.Fprintf(&b, "• #%d %s\n", n.ID, n.Content)
+			if n.Title != "" {
+				fmt.Fprintf(&b, "• #%d *%s* — %s\n", n.ID, n.Title, n.Content)
+			} else {
+				fmt.Fprintf(&b, "• #%d %s\n", n.ID, n.Content)
+			}
 		}
 	}
 	return strings.TrimSpace(b.String()), false

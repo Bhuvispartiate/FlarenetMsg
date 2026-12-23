@@ -921,9 +921,113 @@ func TestDiscussionQueriesReachAI(t *testing.T) {
 	}
 
 	sys := buildAssistantSystemPrompt("", "")
-	for _, want := range []string{"second brain", "update_note", "add_note"} {
+	for _, want := range []string{"second brain", "update_note", "add_note", "session_summary", "note_type"} {
 		if !strings.Contains(sys, want) {
 			t.Fatalf("expected %q in system prompt", want)
 		}
+	}
+}
+
+func TestOKFStructuredMemoryAndSystem1System2Routing(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "okf_routing_test.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	store, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+
+	ctx := context.Background()
+	phone := "919360406137"
+	loc := time.FixedZone("IST", 5*3600+30*60)
+
+	// Upsert OKF note twice with same title updates in place instead of duplicating.
+	id1, updated1, err := store.UpsertMemoryNote(ctx, phone, "PROJECT", "CybeRisk Retainer", "cyberisk, pricing", "Initial quote $2,500/month")
+	if err != nil || updated1 || id1 <= 0 {
+		t.Fatalf("expected initial insert, got id=%d updated=%v err=%v", id1, updated1, err)
+	}
+	id2, updated2, err := store.UpsertMemoryNote(ctx, phone, "PROJECT", "cyberisk retainer", "cyberisk, pricing, q1", "Finalized at $3,000/month")
+	if err != nil || !updated2 || id2 != id1 {
+		t.Fatalf("expected in-place update on matching title, got id=%d (want %d) updated=%v err=%v", id2, id1, updated2, err)
+	}
+
+	if err := store.SetSessionSummary(ctx, phone, "Aligned on CybeRisk Q1 retainer at $3,000/month."); err != nil {
+		t.Fatalf("SetSessionSummary failed: %v", err)
+	}
+	sum, err := store.GetSessionSummary(ctx, phone)
+	if err != nil || !strings.Contains(sum, "$3,000/month") {
+		t.Fatalf("unexpected session summary: %q (err=%v)", sum, err)
+	}
+
+	idx, err := store.ListMemoryIndex(ctx, phone, 50)
+	if err != nil || len(idx) != 1 || idx[0].NoteType != "PROJECT" || !strings.EqualFold(idx[0].Title, "CybeRisk Retainer") {
+		t.Fatalf("unexpected OKF memory index: %#v (err=%v)", idx, err)
+	}
+
+	prompt := buildAssistantUserPrompt(AIContextPayload{
+		NowLocal:       "2026-12-23 09:00:00 +05:30 (Wednesday)",
+		Timezone:       "Asia/Kolkata",
+		UserMessage:    "How should we structure the SLA?",
+		SessionSummary: sum,
+		MemoryIndex:    idx,
+		RecentNotes:    []Note{{ID: id1, NoteType: "PROJECT", Title: "CybeRisk Retainer", Tags: "cyberisk, pricing, q1", Content: "Finalized at $3,000/month"}},
+	}, loc)
+	for _, want := range []string{"Memory Index (OKF Concepts):", "#1 [PROJECT] CybeRisk Retainer", "Session Summary:", "Aligned on CybeRisk"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing %q in prompt:\n%s", want, prompt)
+		}
+	}
+
+	// Verify System-1 vs System-2 local intent routing.
+	if requiresDeepReasoning("Remind me at 6pm to call Raj") {
+		t.Fatalf("simple reminder should route to fast System-1 model")
+	}
+	if !requiresDeepReasoning("Should I launch CybeRisk as a monthly retainer or project-based pricing?") {
+		t.Fatalf("strategy question should route to System-2 reasoning model")
+	}
+
+	// Verify AIClient calls reasoning model on DeepReasoning=true and falls back to fast model on error.
+	var hitPaths []string
+	failReasoning := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPaths = append(hitPaths, r.URL.Path)
+		if failReasoning && strings.Contains(r.URL.Path, "gemini-3.5-flash:") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"not found"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reply\":\"Here is a sharp breakdown.\",\"session_summary\":\"Discussed SLA options.\",\"actions\":[]}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewAIClient("gemini", "", "", []string{"k1"}, "gemini-3.5-flash-lite", "", "", loc)
+	client.SetGeminiReasoningModel("gemini-3.5-flash")
+	client.geminiBaseURL = srv.URL
+
+	// Case 1: DeepReasoning=true tries gemini-3.5-flash, falls back to gemini-3.5-flash-lite on 404.
+	resp, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-23 09:00", Timezone: "Asia/Kolkata", UserMessage: "How should we price this?", DeepReasoning: true})
+	if err != nil || resp.SessionSummary != "Discussed SLA options." {
+		t.Fatalf("expected fallback success with session_summary, got resp=%#v err=%v", resp, err)
+	}
+	if len(hitPaths) != 2 || !strings.Contains(hitPaths[0], "gemini-3.5-flash:") || !strings.Contains(hitPaths[1], "gemini-3.5-flash-lite:") {
+		t.Fatalf("unexpected fallback model sequence: %v", hitPaths)
+	}
+
+	// Case 2: DeepReasoning=true succeeds directly on reasoning model when available.
+	hitPaths = nil
+	failReasoning = false
+	if _, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-23 09:00", Timezone: "Asia/Kolkata", UserMessage: "How should we price this?", DeepReasoning: true}); err != nil {
+		t.Fatalf("reasoning model call failed: %v", err)
+	}
+	if len(hitPaths) != 1 || !strings.Contains(hitPaths[0], "gemini-3.5-flash:") {
+		t.Fatalf("expected single call to reasoning model, got %v", hitPaths)
 	}
 }

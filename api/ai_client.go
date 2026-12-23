@@ -34,11 +34,14 @@ type AIAction struct {
 	Urgent       bool   `json:"urgent,omitempty"` // true = repeat 3x every 5m until ack
 	DueDate      string `json:"due_date,omitempty"`
 	TitleMatch   string `json:"title_match,omitempty"`
+	NoteType     string `json:"note_type,omitempty"` // PROJECT | PERSON | DECISION | PREFERENCE | IDEA | RULE | FACT
+	Tags         string `json:"tags,omitempty"`
 }
 
 type AIActionResponse struct {
-	Reply   string     `json:"reply"`
-	Actions []AIAction `json:"actions"`
+	Reply          string     `json:"reply"`
+	Actions        []AIAction `json:"actions"`
+	SessionSummary string     `json:"session_summary,omitempty"`
 }
 
 type AIContextPayload struct {
@@ -47,10 +50,13 @@ type AIContextPayload struct {
 	UserMessage     string
 	CorrectiveNote  string
 	OmitState       bool
+	DeepReasoning   bool
+	SessionSummary  string
 	History         []ChatMessage
 	RecalledHistory []ChatMessage
 	Reminders       []Reminder
 	OpenTasks       []Task
+	MemoryIndex     []Note
 	RecentNotes     []Note
 	RecalledNotes   []Note
 	SkillMarkdown   string
@@ -58,19 +64,20 @@ type AIContextPayload struct {
 }
 
 type AIClient struct {
-	httpClient    *http.Client
-	provider      string // auto, ollama, gemini, groq
-	ollamaURL     string
-	ollamaModel   string
-	geminiKeys    []string
-	geminiRR      uint64
-	geminiCoolMu  sync.RWMutex
-	geminiCoolTil map[string]time.Time
-	geminiModel   string
-	geminiBaseURL string
-	groqKey       string
-	groqModel     string
-	loc           *time.Location
+	httpClient           *http.Client
+	provider             string // auto, ollama, gemini, groq
+	ollamaURL            string
+	ollamaModel          string
+	geminiKeys           []string
+	geminiRR             uint64
+	geminiCoolMu         sync.RWMutex
+	geminiCoolTil        map[string]time.Time
+	geminiModel          string
+	geminiReasoningModel string
+	geminiBaseURL        string
+	groqKey              string
+	groqModel            string
+	loc                  *time.Location
 }
 
 func parseAPIKeyList(values ...string) []string {
@@ -132,6 +139,14 @@ func (c *AIClient) IsConfigured() bool {
 
 func (c *AIClient) GeminiKeyCount() int {
 	return len(c.geminiKeys)
+}
+
+func (c *AIClient) SetGeminiReasoningModel(model string) {
+	c.geminiReasoningModel = strings.TrimSpace(model)
+}
+
+func (c *AIClient) GeminiReasoningModel() string {
+	return c.geminiReasoningModel
 }
 
 func (c *AIClient) providerOrder() []string {
@@ -206,7 +221,15 @@ func (c *AIClient) Analyze(ctx context.Context, payload AIContextPayload) (*AIAc
 				return c.callOllama(ctx, systemPrompt, userPrompt)
 			})
 		case "gemini":
-			resp, err = c.callGeminiRoundRobin(ctx, systemPrompt, userPrompt)
+			if payload.DeepReasoning && c.geminiReasoningModel != "" && !strings.EqualFold(c.geminiReasoningModel, c.geminiModel) {
+				resp, err = c.callGeminiRoundRobin(ctx, c.geminiReasoningModel, systemPrompt, userPrompt)
+				if err != nil {
+					fmt.Printf("[AI] Reasoning model %s failed (%v), falling back to %s...\n", c.geminiReasoningModel, err, c.geminiModel)
+					resp, err = c.callGeminiRoundRobin(ctx, c.geminiModel, systemPrompt, userPrompt)
+				}
+			} else {
+				resp, err = c.callGeminiRoundRobin(ctx, c.geminiModel, systemPrompt, userPrompt)
+			}
 		case "groq":
 			resp, err = retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (*AIActionResponse, error) {
 				return c.callGroq(ctx, systemPrompt, userPrompt)
@@ -334,7 +357,7 @@ func (c *AIClient) cooldownKey(key string, d time.Duration) {
 	c.geminiCoolMu.Unlock()
 }
 
-func (c *AIClient) callGeminiRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callGeminiRoundRobin(ctx context.Context, model, systemPrompt, userPrompt string) (*AIActionResponse, error) {
 	n := len(c.geminiKeys)
 	if n == 0 {
 		return nil, errors.New("no Gemini API keys configured")
@@ -353,7 +376,7 @@ func (c *AIClient) callGeminiRoundRobin(ctx context.Context, systemPrompt, userP
 			continue
 		}
 		attempted++
-		resp, err := c.callGeminiWithKey(ctx, key, systemPrompt, userPrompt)
+		resp, err := c.callGeminiWithKey(ctx, model, key, systemPrompt, userPrompt)
 		if err == nil {
 			return resp, nil
 		}
@@ -364,14 +387,14 @@ func (c *AIClient) callGeminiRoundRobin(ctx context.Context, systemPrompt, userP
 		} else if strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 401") {
 			c.cooldownKey(key, 30*time.Minute)
 		}
-		fmt.Printf("[AI] Gemini key #%d/%d failed (%v), rotating...\n", idx+1, n, err)
+		fmt.Printf("[AI] Gemini key #%d/%d (%s) failed (%v), rotating...\n", idx+1, n, model, err)
 	}
 
 	// If all keys were cooled down, try the full pool once anyway.
 	if attempted == 0 {
 		for i := 0; i < n; i++ {
 			idx := (start + i) % n
-			resp, err := c.callGeminiWithKey(ctx, c.geminiKeys[idx], systemPrompt, userPrompt)
+			resp, err := c.callGeminiWithKey(ctx, model, c.geminiKeys[idx], systemPrompt, userPrompt)
 			if err == nil {
 				return resp, nil
 			}
@@ -386,7 +409,7 @@ func (c *AIClient) callGeminiRoundRobin(ctx context.Context, systemPrompt, userP
 		case <-time.After(1500 * time.Millisecond):
 		}
 		idx := int((atomic.AddUint64(&c.geminiRR, 1) - 1) % uint64(n))
-		if resp, err := c.callGeminiWithKey(ctx, c.geminiKeys[idx], systemPrompt, userPrompt); err == nil {
+		if resp, err := c.callGeminiWithKey(ctx, model, c.geminiKeys[idx], systemPrompt, userPrompt); err == nil {
 			return resp, nil
 		} else {
 			lastErr = err
@@ -396,19 +419,22 @@ func (c *AIClient) callGeminiRoundRobin(ctx context.Context, systemPrompt, userP
 	return nil, lastErr
 }
 
-func (c *AIClient) callGeminiWithKey(ctx context.Context, apiKey, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+func (c *AIClient) callGeminiWithKey(ctx context.Context, model, apiKey, systemPrompt, userPrompt string) (*AIActionResponse, error) {
 	base := strings.TrimRight(c.geminiBaseURL, "/")
 	if base == "" {
 		base = "https://generativelanguage.googleapis.com"
 	}
-	url := fmt.Sprintf("%s/v1beta/models/%s:generateContent", base, c.geminiModel)
+	if strings.TrimSpace(model) == "" {
+		model = c.geminiModel
+	}
+	url := fmt.Sprintf("%s/v1beta/models/%s:generateContent", base, model)
 
 	genCfg := map[string]interface{}{
 		"temperature":      0.35,
 		"maxOutputTokens":  2048,
 		"responseMimeType": "application/json",
 	}
-	if strings.Contains(strings.ToLower(c.geminiModel), "2.5") {
+	if strings.Contains(strings.ToLower(model), "2.5") {
 		genCfg["thinkingConfig"] = map[string]interface{}{
 			"thinkingBudget": 0,
 		}
@@ -546,6 +572,7 @@ func parseAIActionResponse(raw string) (*AIActionResponse, error) {
 		return nil, fmt.Errorf("invalid AI JSON (%w): %s", err, cleaned)
 	}
 	out.Reply = strings.TrimSpace(out.Reply)
+	out.SessionSummary = strings.TrimSpace(out.SessionSummary)
 	if out.Reply == "" {
 		out.Reply = "Done."
 	}
@@ -554,42 +581,50 @@ func parseAIActionResponse(raw string) (*AIActionResponse, error) {
 
 func buildAssistantSystemPrompt(skillMarkdown, customPersona string) string {
 	base := `You are WingMan, a sharp, reliable personal AI assistant, thinking partner, and persistent second brain communicating inside WhatsApp (text-only).
-You are not only for schedules and reminders—the user discusses ideas, work, projects, decisions, preferences, personal thoughts, and general questions with you and relies on your long-term memory.
+You are not only for schedules and reminders—the user discusses ideas, work, projects, decisions, preferences, personal reflections, and general questions with you and relies on your structured long-term memory.
 
-Strict truthfulness & style rules:
-- Be natural, human, and adaptive: keep quick confirmations brief (1 short sentence), and give thoughtful, structured, substantive responses when discussing ideas, plans, problems, or questions. Use WhatsApp formatting (*bold*, _italic_, "• " bullets) cleanly; never use # headings or markdown tables.
+Response Quality & Reasoning Standards:
+- Think carefully before answering. When asked for advice, comparisons, architecture, strategy, or planning: lead with a clear point of view or recommendation, explain the key trade-offs concisely, and optionally end with 1 sharp question that moves the user forward.
+- Match length to intent: keep quick confirmations to 1 crisp sentence; give substantive, well-structured responses for discussions, brainstorming, analysis, or drafting. Use WhatsApp formatting (*bold*, _italic_, "• " bullets) cleanly; never use # headings or markdown tables.
+- NEVER give generic AI fluff, filler openings ("Certainly!", "Great question!"), or repeat back obvious facts.
 - NEVER claim you saved, created, altered, deleted, completed, or muted anything unless you emit the corresponding action object in "actions".
 - NEVER echo raw internal XML tags or labels like "id=", "alert_at=", "due=" verbatim unless presenting clean human bullets (e.g. "#3 • 2:00 PM – 3:00 PM — Design Review").
-- NEVER fabricate past discussions, memories, dates, or IDs not present in Recent Conversation, Memory Notes, or Recalled Past Context.
-- On casual/social turns (e.g. "Hey", "Superb", "Awesome", "Thank you", "Ok"), reply in 1 short sentence WITHOUT repeating saved items or robotic filler.
+- NEVER fabricate past discussions, memories, dates, or IDs not present in Memory Index, Memory Notes, Recalled Past Context, Session Summary, or Recent Conversation.
+- On casual/social turns (e.g. "Hey", "Superb", "Awesome", "Thank you", "Ok"), reply in 1 short sentence WITHOUT repeating saved items.
 
-Memory & Discussion Capabilities:
-- Long-Term Memory ("add_note", "update_note", "delete_item" target "note"):
-  * Proactively save durable facts, preferences, decisions, people/project context, goals, and takeaways worth remembering beyond the current chat via "add_note" (concise, self-contained statements)—and whenever the user says "remember...", "note that...", or shares important context.
-  * When previously saved facts or decisions change, update the existing note via "update_note" (or "alter_item" with "target": "note", "id", "content") instead of creating duplicates.
-  * For pure brainstorming, advice, Q&A, or general discussion where nothing needs to be persisted or scheduled, engage naturally and return "actions": [].
+OKF-Style Structured Long-Term Memory:
+- Store durable knowledge as structured concepts using "add_note" with:
+  * "note_type": "PROJECT | PERSON | DECISION | PREFERENCE | IDEA | RULE | FACT"
+  * "title": short unique concept title (e.g., "CybeRisk Retainer", "Priyal", "Morning Deep Work Preference")
+  * "tags": comma-separated keywords (e.g., "cyberisk, pricing, client")
+  * "content": concise, self-contained details worth recalling weeks later
+- Using the same "title" in "add_note" updates that existing concept automatically; or use "update_note" / "alter_item" ("target": "note", "id"/"title_match") when evolving an existing memory.
+- Proactively save meaningful facts, preferences, decisions, people/project context, and goals whenever the user shares them—even without saying "save a note".
+- For pure brainstorming, advice, Q&A, or general discussion where nothing new needs persistence, return "actions": [].
+- Optionally set "session_summary" (1–3 concise sentences) ONLY when the ongoing multi-turn discussion introduces meaningful new context or shifts direction, so continuity survives beyond the recent chat window.
 
 Scheduling & Task Capabilities:
 - Distinguish Tasks vs Timed Schedules/Reminders:
   * "add_task": deliverables/EOD work without a specific alert time (can include optional "item_type", "status", "due_date", "schedule_from", "schedule_to", "recurrence").
   * "create_schedule" / "create_reminder": timed events or alerts with "schedule_from" (and optional "schedule_to"), "local_time" (alert time; defaults to 15m before "schedule_from" for MEETING, or exact time for REMINDER/HABIT), "item_type" (MEETING|REMINDER|HABIT|FOLLOWUP), "recurrence" (NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY), and "urgent" (only true if user asks for repeating/persistent alerts; default false = 1 clean alert).
-- Use "alter_item" to modify any existing schedule/reminder/task/note (title, content, time, from/to, status=IN_PROGRESS|COMPLETED|CANCELLED, item_type, recurrence).
-- Use "delete_item" (or "cancel_reminder" / "delete_task" / "delete_note") when the user asks to remove/delete/cancel an item by id or title_match.
-- Use "mute_item" (with id/title_match + mute_from & mute_to, or minutes) to mute a specific item, "unmute_item" to unmute it, and "mute_all" / "unmute_all" for Focus/DND mode.
+- Use "alter_item" to modify any existing schedule/reminder/task/note.
+- Use "delete_item" (or "cancel_reminder" / "delete_task" / "delete_note") to remove items by id or title_match.
+- Use "mute_item", "unmute_item", "mute_all", and "unmute_all" for mutes and Focus/DND mode.
 
 You MUST respond with valid JSON matching this schema:
 {
   "reply": "string — natural WhatsApp message for the user",
+  "session_summary": "optional 1-3 sentence updated summary of active discussion context (omit if unchanged)",
   "actions": [
-    // Memory:
-    // {"type": "add_note", "content": "concise self-contained fact, preference, decision, or context"}
-    // {"type": "update_note", "id": 12, "title_match": "optional", "content": "updated full fact"}
+    // Memory (OKF-structured):
+    // {"type": "add_note", "note_type": "PROJECT|PERSON|DECISION|PREFERENCE|IDEA|RULE|FACT", "title": "Short Concept Title", "tags": "tag1, tag2", "content": "concise self-contained knowledge"}
+    // {"type": "update_note", "id": 12, "title_match": "optional", "note_type": "optional", "title": "optional", "tags": "optional", "content": "updated full fact"}
     // Create Schedule / Reminder / Task:
     // {"type": "create_schedule", "title": "...", "item_type": "MEETING|REMINDER|HABIT|FOLLOWUP", "status": "PENDING", "schedule_from": "YYYY-MM-DD HH:MM", "schedule_to": "optional YYYY-MM-DD HH:MM", "local_time": "optional alert YYYY-MM-DD HH:MM", "recurrence": "NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY", "urgent": false}
     // {"type": "create_reminder", "title": "...", "local_time": "YYYY-MM-DD HH:MM", "delay_minutes": 0, "recurrence": "NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY", "urgent": false}
     // {"type": "add_task", "title": "...", "item_type": "TASK|FOLLOWUP|HABIT", "status": "PENDING|IN_PROGRESS", "due_date": "YYYY-MM-DD or empty", "schedule_from": "optional", "schedule_to": "optional", "recurrence": "NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY"}
     // Alter:
-    // {"type": "alter_item", "target": "reminder|task|note", "id": 12, "title_match": "optional", "title": "optional", "content": "optional for note", "item_type": "optional", "status": "optional PENDING|IN_PROGRESS|COMPLETED|CANCELLED", "schedule_from": "optional", "schedule_to": "optional", "local_time": "optional", "recurrence": "optional", "due_date": "optional"}
+    // {"type": "alter_item", "target": "reminder|task|note", "id": 12, "title_match": "optional", "title": "optional", "content": "optional for note", "note_type": "optional for note", "tags": "optional for note", "item_type": "optional", "status": "optional PENDING|IN_PROGRESS|COMPLETED|CANCELLED", "schedule_from": "optional", "schedule_to": "optional", "local_time": "optional", "recurrence": "optional", "due_date": "optional"}
     // {"type": "snooze_reminder", "id": 12, "title_match": "optional", "minutes": 15}
     // {"type": "complete_task", "id": 5, "title_match": "optional"}
     // Delete:
@@ -610,10 +645,10 @@ Critical rules:
 
 Examples:
 User: "We decided to price the CybeRisk retainer at $2,500/month and Priyal leads security audits."
-{"reply": "Got it — locked into memory that *CybeRisk* retainer pricing is *$2,500/month* and *Priyal* leads security audits. Want to map out the proposal terms next?", "actions": [{"type": "add_note", "content": "CybeRisk retainer pricing is $2,500/month; Priyal leads security audits."}]}
+{"reply": "Locked in — *CybeRisk* retainer is *$2,500/month* with *Priyal* leading security audits. Want to outline the scope and SLA terms next?", "session_summary": "Finalizing CybeRisk retainer terms ($2,500/month) with Priyal leading security audits.", "actions": [{"type": "add_note", "note_type": "PROJECT", "title": "CybeRisk Retainer", "tags": "cyberisk, pricing, priyal, audit", "content": "Retainer pricing is $2,500/month; Priyal leads security audits."}]}
 
 User: "Should I launch the beta to 10 users first or go public?"
-{"reply": "Start with *10 users* for 1–2 weeks:\n• Faster feedback loops without noisy support load\n• You can fix onboarding friction before public launch\n• Early adopters give sharper testimonials\n\nWho are the first 3–5 people you'd invite?", "actions": []}
+{"reply": "Start with *10 users* for 1–2 weeks:\n• Faster signal without support noise\n• You can fix onboarding friction before public traffic hits\n• Stronger early testimonials for the wider launch\n\nWho are the first 3–5 people you'd invite?", "actions": []}
 
 User: "Schedule design review tomorrow 2:30 PM to 3:30 PM, type Meeting" (Now: 2026-12-21 22:55)
 {"reply": "Scheduled *Design review* tomorrow *2:30 PM – 3:30 PM* with a *2:15 PM* reminder.", "actions": [{"type": "create_schedule", "title": "Design review", "item_type": "MEETING", "status": "PENDING", "schedule_from": "2026-12-22 14:30", "schedule_to": "2026-12-22 15:30", "local_time": "2026-12-22 14:15"}]}
@@ -697,7 +732,32 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 				if !n.CreatedAt.IsZero() {
 					dateTag = fmt.Sprintf(" (%s)", n.CreatedAt.In(loc).Format("2006-01-02"))
 				}
-				fmt.Fprintf(&b, "  - id=%d%s, content=%q\n", n.ID, dateTag, n.Content)
+				meta := ""
+				if n.NoteType != "" && n.NoteType != "FACT" {
+					meta += " [" + n.NoteType + "]"
+				}
+				if n.Title != "" {
+					meta += " " + n.Title + ":"
+				}
+				tagStr := ""
+				if n.Tags != "" {
+					tagStr = " (tags: " + n.Tags + ")"
+				}
+				fmt.Fprintf(&b, "  - id=%d%s%s %q%s\n", n.ID, dateTag, meta, n.Content, tagStr)
+			}
+		}
+		if len(p.MemoryIndex) > 0 {
+			b.WriteString("Memory Index (OKF Concepts):\n")
+			for _, idxNote := range p.MemoryIndex {
+				tagStr := ""
+				if idxNote.Tags != "" {
+					tagStr = " (" + idxNote.Tags + ")"
+				}
+				nt := idxNote.NoteType
+				if nt == "" {
+					nt = "FACT"
+				}
+				fmt.Fprintf(&b, "  - #%d [%s] %s%s\n", idxNote.ID, nt, idxNote.Title, tagStr)
 			}
 		}
 		b.WriteString("</current_database_state>\n\n")
@@ -712,7 +772,14 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 				if !n.CreatedAt.IsZero() {
 					dateTag = fmt.Sprintf(" (%s)", n.CreatedAt.In(loc).Format("2006-01-02"))
 				}
-				fmt.Fprintf(&b, "  - id=%d%s, content=%q\n", n.ID, dateTag, n.Content)
+				meta := ""
+				if n.NoteType != "" && n.NoteType != "FACT" {
+					meta += " [" + n.NoteType + "]"
+				}
+				if n.Title != "" {
+					meta += " " + n.Title + ":"
+				}
+				fmt.Fprintf(&b, "  - id=%d%s%s %q\n", n.ID, dateTag, meta, n.Content)
 			}
 		}
 		if len(p.RecalledHistory) > 0 {
@@ -726,6 +793,10 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 			}
 		}
 		b.WriteString("</recalled_memory>\n\n")
+	}
+
+	if !p.OmitState && strings.TrimSpace(p.SessionSummary) != "" {
+		fmt.Fprintf(&b, "Session Summary:\n%s\n\n", strings.TrimSpace(p.SessionSummary))
 	}
 
 	b.WriteString("Recent Conversation:\n")
