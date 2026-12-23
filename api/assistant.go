@@ -157,6 +157,7 @@ type AssistantService struct {
 	ai      *AIClient
 	im      *InstanceManager
 	monitor *MonitorService
+	vstudy  *VStudyService
 
 	mu      sync.Mutex
 	batches map[string]*messageBatch
@@ -168,6 +169,10 @@ type AssistantService struct {
 
 func (a *AssistantService) SetMonitor(m *MonitorService) {
 	a.monitor = m
+}
+
+func (a *AssistantService) SetVStudy(v *VStudyService) {
+	a.vstudy = v
 }
 
 func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg AssistantConfig) *AssistantService {
@@ -474,6 +479,16 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		return
 	}
 
+	if a.vstudy != nil {
+		if reply, handled := a.vstudy.TryFastCommand(ctx, userText, nowLocal); handled {
+			fmt.Printf("[AI] Zero-quota VStudy reply for %s\n", phone)
+			if _, err := wm.SendTextMessage(phone, reply); err != nil {
+				fmt.Printf("[AI] Failed to send VStudy fast reply to %s: %v\n", phone, err)
+			}
+			return
+		}
+	}
+
 	if !a.ai.IsConfigured() {
 		_, _ = wm.SendTextMessage(phone, "⚠️ AI is not configured yet. Please set GEMINI_API_KEYS, OPENROUTER_API_KEY, GROQ_API_KEY, CUSTOM_AI_URL, or OLLAMA_URL in .env.")
 		return
@@ -569,6 +584,11 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		}
 	}
 
+	var vstudyContext string
+	if !omitState && a.vstudy != nil {
+		vstudyContext = a.preloadVStudyContext(ctx, userText)
+	}
+
 	payload := AIContextPayload{
 		NowLocal:        nowLocal.Format("2006-01-02 15:04:05 -07:00 (Monday)"),
 		Timezone:        a.cfg.TimezoneName,
@@ -586,6 +606,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		ChatDirectory:   chatDirectory,
 		RecentInbox:     recentInbox,
 		PendingSends:    pendingSends,
+		VStudyContext:   vstudyContext,
 		SkillMarkdown:   a.loadSkillMarkdown(),
 		CustomPersona:   a.cfg.SystemPersona,
 	}
@@ -594,6 +615,16 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		fmt.Printf("[AI] Analyze failed: %v\n", err)
 		_, _ = wm.SendTextMessage(phone, "⚠️ All configured AI providers hit rate limits or timed out. Please retry in a moment (offline commands like \"list my schedule\", \"find <topic>\", \"done #id\" still work instantly).")
 		return
+	}
+
+	if a.vstudy != nil && hasVStudyQueryAction(res.Actions) {
+		if vctx := a.resolveVStudyQueryContext(ctx, res.Actions); vctx != "" {
+			payload.VStudyContext = vctx
+			payload.CorrectiveNote = "You now have the requested live-synced <vstudy_context>. Answer the user's question directly and accurately (and emit any needed schedule/reminder/task/note actions, without repeating query_vstudy)."
+			if followRes, followErr := a.ai.Analyze(ctx, payload); followErr == nil && followRes != nil {
+				res = followRes
+			}
+		}
 	}
 
 	if needsActionConsistencyRetry(userText, res) {
@@ -1435,6 +1466,12 @@ func (a *AssistantService) maybeSendDailyBriefing(ctx context.Context, now time.
 	notes, _ := a.store.ListRecentNotes(qCtx, primaryPhone, 5)
 
 	msg := formatDailyBriefing(nowLocal, reminders, tasks, notes, a.cfg.Location)
+	if a.vstudy != nil {
+		if collegeBlock := a.vstudy.FormatCollegeBriefingBlock(qCtx, nowLocal); collegeBlock != "" {
+			msg += "\n\n" + collegeBlock
+		}
+		go a.vstudy.DispatchPendingEvents(context.Background())
+	}
 	if _, err := wm.SendTextMessage(primaryPhone, msg); err != nil {
 		fmt.Printf("[AI] Daily briefing send failed: %v\n", err)
 		return

@@ -65,6 +65,7 @@ type AIContextPayload struct {
 	ChatDirectory   []ChatLabel
 	RecentInbox     []InboxMessage
 	PendingSends    []PendingSend
+	VStudyContext   string
 	SkillMarkdown   string
 	CustomPersona   string
 }
@@ -868,6 +869,9 @@ Scheduling & Task Capabilities:
   * You can draft/propose sending a WhatsApp message to ANY contact, phone number, or group FROM the WingMan account (NEVER from Bhuvi) using "propose_outbound_message" ("phone": "target phone or JID, optional if title_match resolves a contact/group from <main_account_chats>", "title_match": "optional contact or group name", "title": "Recipient Display Name", "content": "exact message text to send", "reason": "short purpose").
   * NEVER claim a third-party message was already sent when emitting "propose_outbound_message" — always state clearly that it is queued for approval and instruct the user to reply *approve* (or *approve #<id>*) to send, or *reject* to cancel.
   * If a recipient's phone/JID is missing or ambiguous, ask the user for the phone number first instead of guessing.
+- VStudy College Portal Integration (Saveetha SIMATS):
+  * When the user asks about their college classes, timetable, attendance, safe-bunk math, assignments/session plans, marks/CGPA/arrears, fees/food wallet, notices, OD requests, exams, or college bus, check <vstudy_context> if present.
+  * If <vstudy_context> is missing or lacks the requested section, emit {"type": "query_vstudy", "target": "today|timetable|attendance|courses|course|results|fees|notices|notifications|od|transport|credentials|profile|health", "title_match": "optional course code or name"} (with an empty or brief placeholder reply) so the backend fetches that live-synced VStudy data and immediately calls you again to produce the final answer.
 
 You MUST respond with valid JSON matching this schema:
 {
@@ -894,6 +898,8 @@ You MUST respond with valid JSON matching this schema:
     // {"type": "auto_label_chats", "title_match": "optional chat name or empty for all unlabeled"}
     // {"type": "analyze_all_conversations", "title_match": "optional chat name or empty for all unanalyzed chats"}
     // {"type": "propose_outbound_message", "phone": "optional phone or JID", "title_match": "contact or group name", "title": "Recipient Name", "content": "exact message to send via WingMan", "reason": "purpose"}
+    // VStudy College Portal On-Demand Fetch (only when <vstudy_context> lacks needed college data):
+    // {"type": "query_vstudy", "target": "today|timetable|attendance|courses|course|results|fees|notices|notifications|od|transport|credentials|profile|health", "title_match": "optional course code/name"}
     // Mute:
     // {"type": "mute_item", "target": "reminder|task", "id": 12, "title_match": "optional", "mute_from": "YYYY-MM-DD HH:MM", "mute_to": "YYYY-MM-DD HH:MM", "minutes": 0}
     // {"type": "unmute_item", "target": "reminder|task", "id": 12, "title_match": "optional"}
@@ -1117,6 +1123,12 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 			fmt.Fprintf(&b, "  - #send-%d to=%s (%s): %q\n", ps.ID, ps.RecipientLabel, ps.Target, ps.Message)
 		}
 		b.WriteString("</pending_outbound_approvals>\n\n")
+	}
+
+	if !p.OmitState && strings.TrimSpace(p.VStudyContext) != "" {
+		b.WriteString("<vstudy_context>\n")
+		b.WriteString(strings.TrimSpace(p.VStudyContext))
+		b.WriteString("\n</vstudy_context>\n\n")
 	}
 
 	if !p.OmitState && strings.TrimSpace(p.SessionSummary) != "" {

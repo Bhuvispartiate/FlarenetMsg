@@ -47,6 +47,7 @@ type MCPService struct {
 	dbURL          string
 	monitorStore   *MonitorStore
 	assistantStore *AssistantStore
+	vstudy         *VStudyService
 	hub            *InboxHub
 	im             *InstanceManager
 	assistant      *AssistantService
@@ -101,6 +102,11 @@ func RunStdioMCPServer() {
 		aStore, err := NewAssistantStore(db, isSQLite)
 		if err == nil {
 			svc.assistantStore = aStore
+		}
+
+		vStore, err := NewVStudyStore(db, isSQLite)
+		if err == nil {
+			svc.vstudy = NewVStudyService(vStore, nil, time.FixedZone("IST", 5*3600+30*60))
 		}
 	}
 
@@ -351,6 +357,29 @@ func (s *MCPService) toolDefinitions(readOnlyCaller bool) []map[string]interface
 					"label":    map[string]interface{}{"type": "string", "description": "Optional label filter"},
 					"instance": map[string]interface{}{"type": "string"},
 					"limit":    map[string]interface{}{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "query_vstudy",
+			"description": "Read synced Saveetha VStudy student portal digests from Neon (today, timetable, attendance, courses, course, results, fees, notices, notifications, od, transport, credentials, profile, health).",
+			"inputSchema": map[string]interface{}{
+				"type":     "object",
+				"required": []string{"section"},
+				"properties": map[string]interface{}{
+					"section": map[string]interface{}{"type": "string", "description": "Digest section to read"},
+					"query":   map[string]interface{}{"type": "string", "description": "Optional course code/name when section is 'course'"},
+				},
+			},
+		},
+		{
+			"name":        "list_vstudy_events",
+			"description": "List recent VStudy portal delta events (attendance marks, notices, OD status changes, unseen marks, auth health).",
+			"inputSchema": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"pending_only": map[string]interface{}{"type": "boolean"},
+					"limit":        map[string]interface{}{"type": "integer"},
 				},
 			},
 		},
@@ -744,6 +773,30 @@ func (s *MCPService) executeTool(ctx context.Context, name string, args map[stri
 			return err.Error(), true
 		}
 		return toJSONText(labels), false
+
+	case "query_vstudy":
+		if s.vstudy == nil {
+			return "vstudy service not initialized", true
+		}
+		entry, err := s.vstudy.FetchSection(ctx, argString(args, "section"), argString(args, "query"))
+		if err != nil {
+			return err.Error(), true
+		}
+		if entry == nil {
+			return "section not synced yet in Neon vstudy_cache", false
+		}
+		return toJSONText(entry), false
+
+	case "list_vstudy_events":
+		if s.vstudy == nil || s.vstudy.store == nil {
+			return "vstudy store not initialized", true
+		}
+		limit := int(argInt64(args, "limit"))
+		events, err := s.vstudy.store.ListEvents(ctx, argBool(args, "pending_only"), limit)
+		if err != nil {
+			return err.Error(), true
+		}
+		return toJSONText(events), false
 
 	case "analyze_all_conversations":
 		if readOnlyCaller {

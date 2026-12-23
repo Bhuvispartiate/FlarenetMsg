@@ -829,6 +829,14 @@ func main() {
 	im.monitor = monitor
 	assistant.SetMonitor(monitor)
 
+	vstudyStore, err := NewVStudyStore(im.db, im.isSQLite)
+	if err != nil {
+		fmt.Printf("[FATAL] Failed to initialize VStudy Store: %v\n", err)
+		os.Exit(1)
+	}
+	vstudySvc := NewVStudyService(vstudyStore, assistant, assistant.cfg.Location)
+	assistant.SetVStudy(vstudySvc)
+
 	if roName := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME")); roName != "" {
 		im.EnsureReadOnlyInstance(roName, os.Getenv("READONLY_INSTANCE_API_KEY"))
 	}
@@ -837,6 +845,16 @@ func main() {
 	defer cancelScheduler()
 	go assistant.RunScheduler(schedulerCtx)
 	go monitor.RunContextAnalyzer(schedulerCtx)
+	go func() {
+		select {
+		case <-schedulerCtx.Done():
+			return
+		case <-time.After(12 * time.Second):
+			qCtx, cancel := context.WithTimeout(schedulerCtx, 15*time.Second)
+			_ = vstudySvc.DispatchPendingEvents(qCtx)
+			cancel()
+		}
+	}()
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.Default()
@@ -1410,6 +1428,40 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"success": true})
 	})
 
+	vstudyAPI := api.Group("/vstudy")
+	vstudyAPI.POST("/notify", func(c *gin.Context) {
+		go func() {
+			qCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_ = vstudySvc.DispatchPendingEvents(qCtx)
+		}()
+		c.JSON(http.StatusAccepted, gin.H{"success": true, "message": "VStudy event dispatch scheduled"})
+	})
+	vstudyAPI.GET("/cache/:section", func(c *gin.Context) {
+		entry, err := vstudySvc.FetchSection(c.Request.Context(), c.Param("section"), c.Query("q"))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if entry == nil {
+			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "section not synced yet"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": entry})
+	})
+	vstudyAPI.GET("/events", func(c *gin.Context) {
+		onlyPending := c.Query("pending") == "1" || c.Query("pending") == "true"
+		events, err := vstudyStore.ListEvents(c.Request.Context(), onlyPending, 30)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if events == nil {
+			events = make([]VStudyEvent, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": events})
+	})
+
 	// Embedded HTTP MCP endpoint (secured by AuthMiddleware)
 	mcpSvc := &MCPService{
 		db:             im.db,
@@ -1417,6 +1469,7 @@ func main() {
 		dbURL:          dbURL,
 		monitorStore:   monitorStore,
 		assistantStore: assistantStore,
+		vstudy:         vstudySvc,
 		hub:            inboxHub,
 		im:             im,
 		assistant:      assistant,
