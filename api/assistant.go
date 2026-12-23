@@ -40,8 +40,14 @@ type AssistantConfig struct {
 	GeminiAPIKeys        []string
 	GeminiModel          string
 	GeminiReasoningModel string
-	GroqAPIKey           string
+	GeminiFallbackModels []string
+	OpenRouterKeys       []string
+	OpenRouterModel      string
+	GroqAPIKeys          []string
 	GroqModel            string
+	CustomAIURL          string
+	CustomAIKey          string
+	CustomAIModel        string
 }
 
 func LoadAssistantConfigFromEnv() AssistantConfig {
@@ -68,7 +74,14 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 
 	reasoningModel := strings.TrimSpace(os.Getenv("GEMINI_REASONING_MODEL"))
 	if reasoningModel == "" {
-		reasoningModel = "gemini-3.5-flash"
+		reasoningModel = "gemini-3.5-flash-lite"
+	}
+
+	var fallbackModels []string
+	if rawFB := strings.TrimSpace(os.Getenv("GEMINI_FALLBACK_MODELS")); rawFB != "" {
+		fallbackModels = parseAPIKeyList(rawFB)
+	} else {
+		fallbackModels = []string{"gemini-3.1-flash-lite", "gemini-flash-lite-latest"}
 	}
 
 	return AssistantConfig{
@@ -88,8 +101,14 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 		GeminiAPIKeys:        parseAPIKeyList(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:          strings.TrimSpace(os.Getenv("GEMINI_MODEL")),
 		GeminiReasoningModel: reasoningModel,
-		GroqAPIKey:           strings.TrimSpace(os.Getenv("GROQ_API_KEY")),
+		GeminiFallbackModels: fallbackModels,
+		OpenRouterKeys:       parseAPIKeyList(os.Getenv("OPENROUTER_API_KEYS"), os.Getenv("OPENROUTER_API_KEY")),
+		OpenRouterModel:      strings.TrimSpace(os.Getenv("OPENROUTER_MODEL")),
+		GroqAPIKeys:          parseAPIKeyList(os.Getenv("GROQ_API_KEYS"), os.Getenv("GROQ_API_KEY")),
 		GroqModel:            strings.TrimSpace(os.Getenv("GROQ_MODEL")),
+		CustomAIURL:          strings.TrimSpace(os.Getenv("CUSTOM_AI_URL")),
+		CustomAIKey:          strings.TrimSpace(os.Getenv("CUSTOM_AI_KEY")),
+		CustomAIModel:        strings.TrimSpace(os.Getenv("CUSTOM_AI_MODEL")),
 	}
 }
 
@@ -152,9 +171,21 @@ func (a *AssistantService) SetMonitor(m *MonitorService) {
 }
 
 func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg AssistantConfig) *AssistantService {
-	ai := NewAIClient(cfg.AIProvider, cfg.OllamaURL, cfg.OllamaModel, cfg.GeminiAPIKeys, cfg.GeminiModel, cfg.GroqAPIKey, cfg.GroqModel, cfg.Location)
+	ai := NewAIClient(cfg.AIProvider, cfg.OllamaURL, cfg.OllamaModel, cfg.GeminiAPIKeys, cfg.GeminiModel, "", cfg.GroqModel, cfg.Location)
 	if cfg.GeminiReasoningModel != "" {
 		ai.SetGeminiReasoningModel(cfg.GeminiReasoningModel)
+	}
+	if len(cfg.GeminiFallbackModels) > 0 {
+		ai.SetGeminiFallbackModels(cfg.GeminiFallbackModels)
+	}
+	if len(cfg.OpenRouterKeys) > 0 {
+		ai.ConfigureOpenRouter(cfg.OpenRouterKeys, cfg.OpenRouterModel)
+	}
+	if len(cfg.GroqAPIKeys) > 0 {
+		ai.ConfigureGroqKeys(cfg.GroqAPIKeys)
+	}
+	if cfg.CustomAIURL != "" && cfg.CustomAIModel != "" {
+		ai.ConfigureCustomOpenAI(cfg.CustomAIURL, cfg.CustomAIKey, cfg.CustomAIModel)
 	}
 	if len(cfg.AllowedPhones) == 0 {
 		fmt.Println("[AI] WARN: ALLOWED_SENDER_PHONES is empty — incoming messages will not trigger AI replies.")
@@ -163,10 +194,10 @@ func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg Assista
 			len(cfg.AllowedPhones), cfg.TimezoneName, cfg.BriefingHour, cfg.BriefingMinute)
 	}
 	if !ai.IsConfigured() {
-		fmt.Println("[AI] WARN: No GEMINI_API_KEYS, GROQ_API_KEY, or OLLAMA_URL configured yet.")
+		fmt.Println("[AI] WARN: No GEMINI_API_KEYS, OPENROUTER_API_KEY, GROQ_API_KEY, CUSTOM_AI_URL, or OLLAMA_URL configured yet.")
 	} else {
-		fmt.Printf("[AI] Provider order: %v (gemini_keys=%d, fast_model=%s, reasoning_model=%s, ollama=%s)\n",
-			ai.providerOrder(), ai.GeminiKeyCount(), cfg.GeminiModel, cfg.GeminiReasoningModel, cfg.OllamaModel)
+		fmt.Printf("[AI] Provider order: %v (gemini_keys=%d, fast_model=%s, reasoning_model=%s, openrouter_keys=%d, groq_keys=%d, ollama=%s)\n",
+			ai.providerOrder(), ai.GeminiKeyCount(), cfg.GeminiModel, cfg.GeminiReasoningModel, len(cfg.OpenRouterKeys), len(cfg.GroqAPIKeys), cfg.OllamaModel)
 	}
 
 	svc := &AssistantService{
@@ -436,7 +467,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	}
 
 	if !a.ai.IsConfigured() {
-		_, _ = wm.SendTextMessage(phone, "⚠️ AI is not configured yet. Please set GEMINI_API_KEYS, GROQ_API_KEY, or OLLAMA_URL in .env.")
+		_, _ = wm.SendTextMessage(phone, "⚠️ AI is not configured yet. Please set GEMINI_API_KEYS, OPENROUTER_API_KEY, GROQ_API_KEY, CUSTOM_AI_URL, or OLLAMA_URL in .env.")
 		return
 	}
 
@@ -516,7 +547,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	res, err := a.ai.Analyze(ctx, payload)
 	if err != nil {
 		fmt.Printf("[AI] Analyze failed: %v\n", err)
-		_, _ = wm.SendTextMessage(phone, "⚠️ AI is temporarily unavailable (rate limit or network issue). Please retry in a moment.")
+		_, _ = wm.SendTextMessage(phone, "⚠️ All configured AI providers hit rate limits or timed out. Please retry in a moment (offline commands like \"list my schedule\", \"find <topic>\", \"done #id\" still work instantly).")
 		return
 	}
 

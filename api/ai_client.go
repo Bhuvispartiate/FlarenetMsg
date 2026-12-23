@@ -66,7 +66,7 @@ type AIContextPayload struct {
 
 type AIClient struct {
 	httpClient           *http.Client
-	provider             string // auto, ollama, gemini, groq
+	provider             string // auto, gemini, openrouter, groq, custom, ollama
 	ollamaURL            string
 	ollamaModel          string
 	geminiKeys           []string
@@ -75,9 +75,19 @@ type AIClient struct {
 	geminiCoolTil        map[string]time.Time
 	geminiModel          string
 	geminiReasoningModel string
+	geminiFallbackModels []string
 	geminiBaseURL        string
-	groqKey              string
+	openrouterKeys       []string
+	openrouterRR         uint64
+	openrouterModel      string
+	openrouterBaseURL    string
+	groqKeys             []string
+	groqRR               uint64
 	groqModel            string
+	groqBaseURL          string
+	customURL            string
+	customKey            string
+	customModel          string
 	loc                  *time.Location
 }
 
@@ -120,22 +130,26 @@ func NewAIClient(provider, ollamaURL, ollamaModel string, geminiKeys []string, g
 		loc = time.UTC
 	}
 	return &AIClient{
-		httpClient:    &http.Client{Timeout: 90 * time.Second},
-		provider:      provider,
-		ollamaURL:     strings.TrimRight(strings.TrimSpace(ollamaURL), "/"),
-		ollamaModel:   strings.TrimSpace(ollamaModel),
-		geminiKeys:    parseAPIKeyList(geminiKeys...),
-		geminiCoolTil: make(map[string]time.Time),
-		geminiModel:   strings.TrimSpace(geminiModel),
-		geminiBaseURL: "https://generativelanguage.googleapis.com",
-		groqKey:       strings.TrimSpace(groqKey),
-		groqModel:     strings.TrimSpace(groqModel),
-		loc:           loc,
+		httpClient:           &http.Client{Timeout: 25 * time.Second},
+		provider:             provider,
+		ollamaURL:            strings.TrimRight(strings.TrimSpace(ollamaURL), "/"),
+		ollamaModel:          strings.TrimSpace(ollamaModel),
+		geminiKeys:           parseAPIKeyList(geminiKeys...),
+		geminiCoolTil:        make(map[string]time.Time),
+		geminiModel:          strings.TrimSpace(geminiModel),
+		geminiFallbackModels: []string{"gemini-3.1-flash-lite", "gemini-flash-lite-latest"},
+		geminiBaseURL:        "https://generativelanguage.googleapis.com",
+		openrouterModel:      "openrouter/free",
+		openrouterBaseURL:    "https://openrouter.ai/api/v1/chat/completions",
+		groqKeys:             parseAPIKeyList(groqKey),
+		groqModel:            strings.TrimSpace(groqModel),
+		groqBaseURL:          "https://api.groq.com/openai/v1/chat/completions",
+		loc:                  loc,
 	}
 }
 
 func (c *AIClient) IsConfigured() bool {
-	return c.ollamaURL != "" || len(c.geminiKeys) > 0 || c.groqKey != ""
+	return c.ollamaURL != "" || len(c.geminiKeys) > 0 || len(c.openrouterKeys) > 0 || len(c.groqKeys) > 0 || c.customURL != ""
 }
 
 func (c *AIClient) GeminiKeyCount() int {
@@ -150,24 +164,59 @@ func (c *AIClient) GeminiReasoningModel() string {
 	return c.geminiReasoningModel
 }
 
+func (c *AIClient) SetGeminiFallbackModels(models []string) {
+	var clean []string
+	seen := make(map[string]bool)
+	for _, raw := range models {
+		for _, part := range strings.Split(raw, ",") {
+			m := strings.TrimSpace(part)
+			if m != "" && !seen[m] {
+				seen[m] = true
+				clean = append(clean, m)
+			}
+		}
+	}
+	c.geminiFallbackModels = clean
+}
+
+func (c *AIClient) ConfigureOpenRouter(keys []string, model string) {
+	c.openrouterKeys = parseAPIKeyList(keys...)
+	if strings.TrimSpace(model) != "" {
+		c.openrouterModel = strings.TrimSpace(model)
+	}
+}
+
+func (c *AIClient) ConfigureGroqKeys(keys []string) {
+	parsed := parseAPIKeyList(keys...)
+	if len(parsed) > 0 {
+		c.groqKeys = parsed
+	}
+}
+
+func (c *AIClient) ConfigureCustomOpenAI(endpointURL, apiKey, model string) {
+	c.customURL = strings.TrimSpace(endpointURL)
+	c.customKey = strings.TrimSpace(apiKey)
+	c.customModel = strings.TrimSpace(model)
+}
+
 func (c *AIClient) providerOrder() []string {
 	switch c.provider {
 	case "ollama":
 		return c.appendFallbacks([]string{"ollama"})
 	case "gemini":
 		return c.appendFallbacks([]string{"gemini"})
+	case "openrouter":
+		return c.appendFallbacks([]string{"openrouter"})
 	case "groq":
 		return c.appendFallbacks([]string{"groq"})
-	default: // auto: prefer Gemini when keys exist, otherwise Ollama/Groq
+	case "custom":
+		return c.appendFallbacks([]string{"custom"})
+	default: // auto: prefer Gemini when keys exist, then OpenRouter/Groq/Custom/Ollama
 		var order []string
-		if len(c.geminiKeys) > 0 {
-			order = append(order, "gemini")
-		}
-		if c.ollamaURL != "" {
-			order = append(order, "ollama")
-		}
-		if c.groqKey != "" {
-			order = append(order, "groq")
+		for _, p := range []string{"gemini", "openrouter", "groq", "custom", "ollama"} {
+			if c.hasProvider(p) {
+				order = append(order, p)
+			}
 		}
 		return order
 	}
@@ -182,7 +231,7 @@ func (c *AIClient) appendFallbacks(primary []string) []string {
 			order = append(order, p)
 		}
 	}
-	for _, p := range []string{"gemini", "groq", "ollama"} {
+	for _, p := range []string{"gemini", "openrouter", "groq", "custom", "ollama"} {
 		if c.hasProvider(p) && !seen[p] {
 			seen[p] = true
 			order = append(order, p)
@@ -197,8 +246,12 @@ func (c *AIClient) hasProvider(p string) bool {
 		return c.ollamaURL != ""
 	case "gemini":
 		return len(c.geminiKeys) > 0
+	case "openrouter":
+		return len(c.openrouterKeys) > 0
 	case "groq":
-		return c.groqKey != ""
+		return len(c.groqKeys) > 0
+	case "custom":
+		return c.customURL != "" && c.customModel != ""
 	default:
 		return false
 	}
@@ -206,7 +259,7 @@ func (c *AIClient) hasProvider(p string) bool {
 
 func (c *AIClient) Analyze(ctx context.Context, payload AIContextPayload) (*AIActionResponse, error) {
 	if !c.IsConfigured() {
-		return nil, errors.New("no AI provider configured (set GEMINI_API_KEYS, GROQ_API_KEY, or OLLAMA_URL)")
+		return nil, errors.New("no AI provider configured (set GEMINI_API_KEYS, OPENROUTER_API_KEY, GROQ_API_KEY, CUSTOM_AI_URL, or OLLAMA_URL)")
 	}
 
 	systemPrompt := buildAssistantSystemPrompt(payload.SkillMarkdown, payload.CustomPersona)
@@ -222,18 +275,14 @@ func (c *AIClient) Analyze(ctx context.Context, payload AIContextPayload) (*AIAc
 				return c.callOllama(ctx, systemPrompt, userPrompt)
 			})
 		case "gemini":
-			if payload.DeepReasoning && c.geminiReasoningModel != "" && !strings.EqualFold(c.geminiReasoningModel, c.geminiModel) {
-				resp, err = c.callGeminiRoundRobin(ctx, c.geminiReasoningModel, systemPrompt, userPrompt)
-				if err != nil {
-					fmt.Printf("[AI] Reasoning model %s failed (%v), falling back to %s...\n", c.geminiReasoningModel, err, c.geminiModel)
-					resp, err = c.callGeminiRoundRobin(ctx, c.geminiModel, systemPrompt, userPrompt)
-				}
-			} else {
-				resp, err = c.callGeminiRoundRobin(ctx, c.geminiModel, systemPrompt, userPrompt)
-			}
+			resp, err = c.callGeminiWithFallbacks(ctx, payload.DeepReasoning, systemPrompt, userPrompt)
+		case "openrouter":
+			resp, err = c.callOpenRouterRoundRobin(ctx, systemPrompt, userPrompt)
 		case "groq":
+			resp, err = c.callGroqRoundRobin(ctx, systemPrompt, userPrompt)
+		case "custom":
 			resp, err = retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (*AIActionResponse, error) {
-				return c.callGroq(ctx, systemPrompt, userPrompt)
+				return c.callOpenAICompat(ctx, c.customURL, c.customKey, c.customModel, nil, systemPrompt, userPrompt, true)
 			})
 		}
 		if err == nil {
@@ -345,17 +394,57 @@ func (c *AIClient) callOllama(ctx context.Context, systemPrompt, userPrompt stri
 	return parseAIActionResponse(parsed.Message.Content)
 }
 
-func (c *AIClient) isKeyCooledDown(key string, now time.Time) bool {
+func (c *AIClient) isKeyCooledDown(model, key string, now time.Time) bool {
 	c.geminiCoolMu.RLock()
-	until, ok := c.geminiCoolTil[key]
+	until, ok := c.geminiCoolTil[model+"|"+key]
 	c.geminiCoolMu.RUnlock()
 	return ok && now.Before(until)
 }
 
-func (c *AIClient) cooldownKey(key string, d time.Duration) {
+func (c *AIClient) cooldownKey(model, key string, d time.Duration) {
 	c.geminiCoolMu.Lock()
-	c.geminiCoolTil[key] = time.Now().Add(d)
+	c.geminiCoolTil[model+"|"+key] = time.Now().Add(d)
 	c.geminiCoolMu.Unlock()
+}
+
+func (c *AIClient) callGeminiWithFallbacks(ctx context.Context, deepReasoning bool, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+	var models []string
+	seen := make(map[string]bool)
+	addModel := func(m string) {
+		m = strings.TrimSpace(m)
+		if m != "" && !seen[m] {
+			seen[m] = true
+			models = append(models, m)
+		}
+	}
+
+	if deepReasoning && c.geminiReasoningModel != "" && !strings.EqualFold(c.geminiReasoningModel, c.geminiModel) {
+		// Give a distinct reasoning model a tight budget so a stalled model fails over fast.
+		rCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+		resp, err := c.callGeminiRoundRobin(rCtx, c.geminiReasoningModel, systemPrompt, userPrompt)
+		cancel()
+		if err == nil {
+			return resp, nil
+		}
+		fmt.Printf("[AI] Reasoning model %s failed (%v), falling back to %s...\n", c.geminiReasoningModel, err, c.geminiModel)
+		seen[c.geminiReasoningModel] = true
+	}
+
+	addModel(c.geminiModel)
+	for _, fm := range c.geminiFallbackModels {
+		addModel(fm)
+	}
+
+	var lastErr error
+	for _, m := range models {
+		resp, err := c.callGeminiRoundRobin(ctx, m, systemPrompt, userPrompt)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		fmt.Printf("[AI] Gemini model %s failed (%v), trying next fallback...\n", m, err)
+	}
+	return nil, lastErr
 }
 
 func (c *AIClient) callGeminiRoundRobin(ctx context.Context, model, systemPrompt, userPrompt string) (*AIActionResponse, error) {
@@ -373,48 +462,59 @@ func (c *AIClient) callGeminiRoundRobin(ctx context.Context, model, systemPrompt
 	for i := 0; i < n; i++ {
 		idx := (start + i) % n
 		key := c.geminiKeys[idx]
-		if c.isKeyCooledDown(key, now) {
+		if c.isKeyCooledDown(model, key, now) {
 			continue
 		}
 		attempted++
-		resp, err := c.callGeminiWithKey(ctx, model, key, systemPrompt, userPrompt)
+		callCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		resp, err := c.callGeminiWithKey(callCtx, model, key, systemPrompt, userPrompt)
+		cancel()
 		if err == nil {
 			return resp, nil
 		}
 		lastErr = err
+		errStr := err.Error()
 		var retriable *retriableAIError
 		if errors.As(err, &retriable) {
 			sawRetriable = true
-		} else if strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 401") {
-			c.cooldownKey(key, 30*time.Minute)
+			if strings.Contains(errStr, "HTTP 503") || errors.Is(err, context.DeadlineExceeded) {
+				c.cooldownKey(model, key, 2*time.Minute)
+			}
+		} else if strings.Contains(errStr, "HTTP 403") || strings.Contains(errStr, "HTTP 401") || strings.Contains(errStr, "HTTP 404") {
+			c.cooldownKey(model, key, 30*time.Minute)
 		}
 		fmt.Printf("[AI] Gemini key #%d/%d (%s) failed (%v), rotating...\n", idx+1, n, model, err)
-	}
-
-	// If all keys were cooled down, try the full pool once anyway.
-	if attempted == 0 {
-		for i := 0; i < n; i++ {
-			idx := (start + i) % n
-			resp, err := c.callGeminiWithKey(ctx, model, c.geminiKeys[idx], systemPrompt, userPrompt)
-			if err == nil {
-				return resp, nil
-			}
-			lastErr = err
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, lastErr
 		}
 	}
 
-	if sawRetriable {
+	// If all keys were cooled down, try one key once anyway in case cooldown cleared.
+	if attempted == 0 {
+		idx := start % n
+		callCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		resp, err := c.callGeminiWithKey(callCtx, model, c.geminiKeys[idx], systemPrompt, userPrompt)
+		cancel()
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+
+	if sawRetriable && ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(800 * time.Millisecond):
 		}
 		idx := int((atomic.AddUint64(&c.geminiRR, 1) - 1) % uint64(n))
-		if resp, err := c.callGeminiWithKey(ctx, model, c.geminiKeys[idx], systemPrompt, userPrompt); err == nil {
+		callCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		resp, err := c.callGeminiWithKey(callCtx, model, c.geminiKeys[idx], systemPrompt, userPrompt)
+		cancel()
+		if err == nil {
 			return resp, nil
-		} else {
-			lastErr = err
 		}
+		lastErr = err
 	}
 
 	return nil, lastErr
@@ -500,19 +600,62 @@ func (c *AIClient) callGeminiWithKey(ctx context.Context, model, apiKey, systemP
 	return parseAIActionResponse(parsed.Candidates[0].Content.Parts[0].Text)
 }
 
-func (c *AIClient) callGroq(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
-	url := "https://api.groq.com/openai/v1/chat/completions"
+func (c *AIClient) callOpenRouterRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+	n := len(c.openrouterKeys)
+	if n == 0 {
+		return nil, errors.New("no OpenRouter API key configured")
+	}
+	headers := map[string]string{
+		"HTTP-Referer": "https://flarenetmsg.onrender.com",
+		"X-Title":      "WingMan Assistant",
+	}
+	start := int((atomic.AddUint64(&c.openrouterRR, 1) - 1) % uint64(n))
+	var lastErr error
+	for i := 0; i < n; i++ {
+		key := c.openrouterKeys[(start+i)%n]
+		resp, err := retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (*AIActionResponse, error) {
+			return c.callOpenAICompat(ctx, c.openrouterBaseURL, key, c.openrouterModel, headers, systemPrompt, userPrompt, true)
+		})
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
 
+func (c *AIClient) callGroqRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+	n := len(c.groqKeys)
+	if n == 0 {
+		return nil, errors.New("no Groq API key configured")
+	}
+	start := int((atomic.AddUint64(&c.groqRR, 1) - 1) % uint64(n))
+	var lastErr error
+	for i := 0; i < n; i++ {
+		key := c.groqKeys[(start+i)%n]
+		resp, err := retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (*AIActionResponse, error) {
+			return c.callOpenAICompat(ctx, c.groqBaseURL, key, c.groqModel, nil, systemPrompt, userPrompt, true)
+		})
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, model string, extraHeaders map[string]string, systemPrompt, userPrompt string, useJSONFormat bool) (*AIActionResponse, error) {
 	reqBody := map[string]interface{}{
-		"model":       c.groqModel,
-		"temperature": 0.3,
-		"response_format": map[string]string{
-			"type": "json_object",
-		},
+		"model":       model,
+		"temperature": 0.35,
+		"max_tokens":  2048,
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userPrompt},
 		},
+	}
+	if useJSONFormat {
+		reqBody["response_format"] = map[string]string{"type": "json_object"}
 	}
 
 	bodyBytes, err := json.Marshal(reqBody)
@@ -520,12 +663,17 @@ func (c *AIClient) callGroq(ctx context.Context, systemPrompt, userPrompt string
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.groqKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -534,8 +682,12 @@ func (c *AIClient) callGroq(ctx context.Context, systemPrompt, userPrompt string
 	defer resp.Body.Close()
 
 	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusBadRequest && useJSONFormat {
+		// Some OpenRouter :free / open-weights endpoints reject response_format=json_object.
+		return c.callOpenAICompat(ctx, endpointURL, apiKey, model, extraHeaders, systemPrompt, userPrompt, false)
+	}
 	if resp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("groq HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		err := fmt.Errorf("provider (%s) HTTP %d: %s", model, resp.StatusCode, strings.TrimSpace(string(raw)))
 		if isRetriableStatus(resp.StatusCode) {
 			return nil, &retriableAIError{err: err}
 		}
@@ -550,10 +702,10 @@ func (c *AIClient) callGroq(ctx context.Context, systemPrompt, userPrompt string
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("groq decode error: %w", err)
+		return nil, fmt.Errorf("openai-compat decode error: %w", err)
 	}
-	if len(parsed.Choices) == 0 {
-		return nil, errors.New("groq returned empty choices")
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		return nil, errors.New("provider returned empty choices")
 	}
 
 	return parseAIActionResponse(parsed.Choices[0].Message.Content)
@@ -570,8 +722,18 @@ func parseAIActionResponse(raw string) (*AIActionResponse, error) {
 
 	var out AIActionResponse
 	if err := json.Unmarshal([]byte(cleaned), &out); err != nil {
+		if start := strings.IndexByte(cleaned, '{'); start >= 0 {
+			if end := strings.LastIndexByte(cleaned, '}'); end > start {
+				candidate := cleaned[start : end+1]
+				if err2 := json.Unmarshal([]byte(candidate), &out); err2 == nil {
+					goto parsedOK
+				}
+			}
+		}
 		return nil, fmt.Errorf("invalid AI JSON (%w): %s", err, cleaned)
 	}
+
+parsedOK:
 	out.Reply = strings.TrimSpace(out.Reply)
 	out.SessionSummary = strings.TrimSpace(out.SessionSummary)
 	if out.Reply == "" {

@@ -720,6 +720,10 @@ func buildHealthHandler(startTime time.Time, im *InstanceManager, assistant *Ass
 				"gemini_keys":            assistant.ai.GeminiKeyCount(),
 				"gemini_model":           assistant.ai.geminiModel,
 				"gemini_reasoning_model": assistant.ai.GeminiReasoningModel(),
+				"gemini_fallbacks":       assistant.ai.geminiFallbackModels,
+				"openrouter_keys":        len(assistant.ai.openrouterKeys),
+				"groq_keys":              len(assistant.ai.groqKeys),
+				"custom_ai":              assistant.ai.customURL != "",
 			}
 		}
 

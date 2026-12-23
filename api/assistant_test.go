@@ -1230,3 +1230,66 @@ func TestResolveDatabaseConfigPostgresPooler(t *testing.T) {
 		t.Fatalf("unexpected sqlite config: drv=%q isSQLite=%v dsn=%q", drv2, isSQLite2, dsn2)
 	}
 }
+
+func TestMultiModelAndOpenRouterFallback(t *testing.T) {
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	ctx := context.Background()
+
+	// 1. Gemini multi-model fallback: primary 429 -> falls back to gemini-3.1-flash-lite.
+	var gemHits []string
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gemHits = append(gemHits, r.URL.Path)
+		if strings.Contains(r.URL.Path, "gemini-3.5-flash-lite:") {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":429,"message":"rate limit"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reply\":\"Backup Gemini worked.\",\"actions\":[]}"}]}}]}`))
+	}))
+	defer gemSrv.Close()
+
+	c1 := NewAIClient("gemini", "", "", []string{"k1"}, "gemini-3.5-flash-lite", "", "", loc)
+	c1.geminiBaseURL = gemSrv.URL
+	c1.SetGeminiFallbackModels([]string{"gemini-3.1-flash-lite", "gemini-flash-lite-latest"})
+	resp1, err := c1.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-23 10:00", Timezone: "Asia/Kolkata", UserMessage: "Hi"})
+	if err != nil || resp1.Reply != "Backup Gemini worked." {
+		t.Fatalf("expected Gemini multi-model fallback success, got resp=%#v err=%v", resp1, err)
+	}
+	if len(gemHits) < 2 || !strings.Contains(gemHits[len(gemHits)-1], "gemini-3.1-flash-lite:") {
+		t.Fatalf("expected fallback to gemini-3.1-flash-lite, hits=%v", gemHits)
+	}
+
+	// 2. Cross-provider failover: Gemini 503 -> OpenRouter (:free) retries without response_format on 400 and wraps prose.
+	deadGem := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":503,"message":"unavailable"}}`))
+	}))
+	defer deadGem.Close()
+
+	orAttempts := 0
+	orSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		orAttempts++
+		var req map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if _, hasRF := req["response_format"]; hasRF {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"response_format not supported"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Sure, here is the JSON:\n{\"reply\":\"OpenRouter saved the day.\",\"actions\":[]}"}}]}`))
+	}))
+	defer orSrv.Close()
+
+	c2 := NewAIClient("gemini", "", "", []string{"k1"}, "gemini-3.5-flash-lite", "", "", loc)
+	c2.geminiBaseURL = deadGem.URL
+	c2.SetGeminiFallbackModels(nil)
+	c2.ConfigureOpenRouter([]string{"or-key-1"}, "openrouter/free")
+	c2.openrouterBaseURL = orSrv.URL
+
+	resp2, err := c2.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-23 10:00", Timezone: "Asia/Kolkata", UserMessage: "Help me brainstorm"})
+	if err != nil || resp2.Reply != "OpenRouter saved the day." || orAttempts != 2 {
+		t.Fatalf("expected OpenRouter failover success (2 attempts), got resp=%#v err=%v attempts=%d", resp2, err, orAttempts)
+	}
+}
