@@ -425,7 +425,8 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	a.sendTyping(wm, phone, true)
 	defer a.sendTyping(wm, phone, false)
 
-	history, err := a.store.GetRecentHistory(ctx, phone, 8)
+	const recentHistoryLimit = 20
+	history, err := a.store.GetRecentHistory(ctx, phone, recentHistoryLimit)
 	if err != nil {
 		fmt.Printf("[AI] History load warning: %v\n", err)
 	}
@@ -437,7 +438,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	if err != nil {
 		fmt.Printf("[AI] Tasks load warning: %v\n", err)
 	}
-	notes, err := a.store.ListRecentNotes(ctx, phone, 10)
+	notes, err := a.store.ListRecentNotes(ctx, phone, 25)
 	if err != nil {
 		fmt.Printf("[AI] Notes load warning: %v\n", err)
 	}
@@ -454,17 +455,32 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 
 	fmt.Printf("[AI] Processing message from %s via instance '%s'...\n", phone, wm.instanceName)
 	omitState := isCasualSocialMessage(userText)
+	var recalledNotes []Note
+	var recalledHistory []ChatMessage
+	if !omitState {
+		excludeIDs := make(map[int64]bool, len(notes))
+		for _, n := range notes {
+			excludeIDs[n.ID] = true
+		}
+		recalledNotes, recalledHistory, err = a.store.RecallRelevantMemory(ctx, phone, userText, excludeIDs, recentHistoryLimit, 10, 8)
+		if err != nil {
+			fmt.Printf("[AI] Memory recall warning: %v\n", err)
+		}
+	}
+
 	payload := AIContextPayload{
-		NowLocal:      nowLocal.Format("2006-01-02 15:04:05 -07:00 (Monday)"),
-		Timezone:      a.cfg.TimezoneName,
-		UserMessage:   userText,
-		OmitState:     omitState,
-		History:       history,
-		Reminders:     reminders,
-		OpenTasks:     tasks,
-		RecentNotes:   notes,
-		SkillMarkdown: a.loadSkillMarkdown(),
-		CustomPersona: a.cfg.SystemPersona,
+		NowLocal:        nowLocal.Format("2006-01-02 15:04:05 -07:00 (Monday)"),
+		Timezone:        a.cfg.TimezoneName,
+		UserMessage:     userText,
+		OmitState:       omitState,
+		History:         history,
+		RecalledHistory: recalledHistory,
+		Reminders:       reminders,
+		OpenTasks:       tasks,
+		RecentNotes:     notes,
+		RecalledNotes:   recalledNotes,
+		SkillMarkdown:   a.loadSkillMarkdown(),
+		CustomPersona:   a.cfg.SystemPersona,
 	}
 	res, err := a.ai.Analyze(ctx, payload)
 	if err != nil {
@@ -481,7 +497,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		}
 	}
 
-	receipts := a.applyActions(ctx, phone, nowLocal, reminders, tasks, res.Actions)
+	receipts := a.applyActions(ctx, phone, nowLocal, reminders, tasks, notes, res.Actions)
 	if len(res.Actions) == 0 && strings.HasSuffix(strings.TrimSpace(res.Reply), ":") {
 		includeUpcoming := !strings.Contains(strings.ToLower(userText), "today")
 		res.Reply = formatScheduleSummary(nowLocal, reminders, tasks, notes, a.cfg.Location, includeUpcoming)
@@ -655,7 +671,25 @@ func reminderTitleByID(id int64, active []Reminder) string {
 	return ""
 }
 
-func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLocal time.Time, activeReminders []Reminder, openTasks []Task, actions []AIAction) []string {
+func resolveTargetNoteID(act AIAction, notes []Note) int64 {
+	if act.ID > 0 {
+		return act.ID
+	}
+	needle := strings.ToLower(strings.TrimSpace(act.TitleMatch))
+	if needle == "" {
+		needle = strings.ToLower(strings.TrimSpace(act.Title))
+	}
+	if needle != "" {
+		for _, n := range notes {
+			if strings.Contains(strings.ToLower(n.Content), needle) {
+				return n.ID
+			}
+		}
+	}
+	return 0
+}
+
+func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLocal time.Time, activeReminders []Reminder, openTasks []Task, recentNotes []Note, actions []AIAction) []string {
 	var receipts []string
 	for _, act := range actions {
 		fmt.Printf("[AI] Action for %s: type=%s target=%s id=%d\n", phone, act.Type, act.Target, act.ID)
@@ -727,6 +761,19 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 
 		case "alter_item", "update_reminder":
 			target := strings.ToLower(strings.TrimSpace(act.Target))
+			if target == "note" {
+				noteID := resolveTargetNoteID(act, recentNotes)
+				newContent := strings.TrimSpace(act.Content)
+				if newContent == "" {
+					newContent = strings.TrimSpace(act.Title)
+				}
+				if noteID > 0 && newContent != "" {
+					if err := a.store.UpdateNote(ctx, phone, noteID, newContent); err == nil {
+						receipts = append(receipts, fmt.Sprintf("✓ _Updated memory #%d_", noteID))
+					}
+				}
+				continue
+			}
 			isTask := target == "task"
 			if target == "" && act.ID <= 0 && len(resolveTargetReminderIDs(act, activeReminders)) == 0 && len(resolveTargetTaskIDs(act, openTasks)) > 0 {
 				isTask = true
@@ -805,9 +852,10 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 					}
 				}
 			case "note":
-				if act.ID > 0 {
-					if err := a.store.DeleteNote(ctx, phone, act.ID); err == nil {
-						receipts = append(receipts, fmt.Sprintf("✓ _Deleted note #%d_", act.ID))
+				noteID := resolveTargetNoteID(act, recentNotes)
+				if noteID > 0 {
+					if err := a.store.DeleteNote(ctx, phone, noteID); err == nil {
+						receipts = append(receipts, fmt.Sprintf("✓ _Deleted note #%d_", noteID))
 					}
 				}
 			default:
@@ -948,14 +996,27 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 		case "add_note":
 			if strings.TrimSpace(act.Content) != "" {
 				if id, err := a.store.AddNote(ctx, phone, act.Content); err == nil {
-					receipts = append(receipts, fmt.Sprintf("✓ _Note #%d saved_", id))
+					receipts = append(receipts, fmt.Sprintf("✓ _Saved to memory (#%d)_", id))
+				}
+			}
+
+		case "update_note":
+			noteID := resolveTargetNoteID(act, recentNotes)
+			newContent := strings.TrimSpace(act.Content)
+			if newContent == "" {
+				newContent = strings.TrimSpace(act.Title)
+			}
+			if noteID > 0 && newContent != "" {
+				if err := a.store.UpdateNote(ctx, phone, noteID, newContent); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Updated memory #%d_", noteID))
 				}
 			}
 
 		case "delete_note":
-			if act.ID > 0 {
-				if err := a.store.DeleteNote(ctx, phone, act.ID); err == nil {
-					receipts = append(receipts, fmt.Sprintf("✓ _Removed note #%d_", act.ID))
+			noteID := resolveTargetNoteID(act, recentNotes)
+			if noteID > 0 {
+				if err := a.store.DeleteNote(ctx, phone, noteID); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Removed note #%d_", noteID))
 				}
 			}
 		}
@@ -1327,7 +1388,14 @@ func isScheduleOrListQuery(text string) bool {
 			return false
 		}
 	}
-	viewCues := []string{"list", "show", "what is", "what's", "whats", "what are", "get my", "check my", "check ", "view ", "anything ", "my schedule", "today's schedule", "my timetable", "today's timetable", "my reminders", "my tasks", "my notes", "my agenda"}
+	padded := " " + u + " "
+	discussionCues := []string{" about ", " discuss", " idea", " why ", " how ", " suggest", " think", " opinion", " remember", " recall", " launch", " strategy"}
+	for _, d := range discussionCues {
+		if strings.Contains(padded, d) {
+			return false
+		}
+	}
+	viewCues := []string{"list", "show", "what is my", "what's my", "whats my", "what are my", "get my", "check my", "view my", "my schedule", "today's schedule", "my timetable", "today's timetable", "my reminders", "my tasks", "my notes", "my agenda"}
 	hasCue := false
 	for _, c := range viewCues {
 		if strings.Contains(u, c) {
@@ -1338,7 +1406,7 @@ func isScheduleOrListQuery(text string) bool {
 	if !hasCue {
 		return false
 	}
-	nouns := []string{"schedule", "timetable", "agenda", "plan", "reminder", "task", "todo", "to-do", "note", "today", "next"}
+	nouns := []string{"schedule", "timetable", "agenda", "reminder", "task", "todo", "to-do", "note"}
 	for _, n := range nouns {
 		if strings.Contains(u, n) {
 			return true

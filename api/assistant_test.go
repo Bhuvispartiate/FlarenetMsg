@@ -823,3 +823,107 @@ func TestGeminiCooldownOn403(t *testing.T) {
 		t.Fatalf("expected dead-key to be cooled down after 1st 403 (hits=%v)", hits)
 	}
 }
+
+func TestMemoryRecallUpdateAndDeepHistory(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "memory_test.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	store, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+
+	ctx := context.Background()
+	phone := "919360406137"
+	loc := time.FixedZone("IST", 5*3600+30*60)
+
+	// Turn 1 discusses CybeRisk pricing, followed by 24 unrelated turns (50 total messages > old 40 cap).
+	if err := store.AppendChatTurn(ctx, phone, "Let's set CybeRisk pricing to $2,500/month", "Got it, $2,500/month for CybeRisk."); err != nil {
+		t.Fatalf("AppendChatTurn initial failed: %v", err)
+	}
+	for i := 0; i < 24; i++ {
+		if err := store.AppendChatTurn(ctx, phone, "Unrelated check-in", "All good."); err != nil {
+			t.Fatalf("AppendChatTurn %d failed: %v", i, err)
+		}
+	}
+
+	allHist, err := store.GetRecentHistory(ctx, phone, 100)
+	if err != nil || len(allHist) != 50 {
+		t.Fatalf("expected 50 retained messages, got %d (err=%v)", len(allHist), err)
+	}
+
+	oldNoteID, err := store.AddNote(ctx, phone, "CybeRisk retainer is $2,500/month")
+	if err != nil {
+		t.Fatalf("AddNote old failed: %v", err)
+	}
+	recentNoteID, err := store.AddNote(ctx, phone, "Preferred coffee is black americano")
+	if err != nil {
+		t.Fatalf("AddNote recent failed: %v", err)
+	}
+
+	svc := NewAssistantService(im, store, AssistantConfig{Location: loc})
+	receipts := svc.applyActions(ctx, phone, time.Now().In(loc), nil, nil, []Note{{ID: oldNoteID, Content: "CybeRisk retainer is $2,500/month"}}, []AIAction{
+		{Type: "update_note", ID: oldNoteID, Content: "CybeRisk retainer is $3,000/month starting Q1"},
+	})
+	if len(receipts) != 1 || !strings.Contains(receipts[0], "Updated memory") {
+		t.Fatalf("unexpected update_note receipts: %#v", receipts)
+	}
+
+	recalledNotes, recalledHist, err := store.RecallRelevantMemory(ctx, phone, "What was the CybeRisk retainer pricing?", map[int64]bool{recentNoteID: true}, 20, 5, 5)
+	if err != nil {
+		t.Fatalf("RecallRelevantMemory failed: %v", err)
+	}
+	if len(recalledNotes) != 1 || !strings.Contains(recalledNotes[0].Content, "$3,000/month") {
+		t.Fatalf("expected updated CybeRisk note in recall, got %#v", recalledNotes)
+	}
+	if len(recalledHist) < 1 || !strings.Contains(recalledHist[0].Content, "CybeRisk") {
+		t.Fatalf("expected older CybeRisk chat turn in recall, got %#v", recalledHist)
+	}
+
+	prompt := buildAssistantUserPrompt(AIContextPayload{
+		NowLocal:        "2026-12-23 09:00:00 +05:30 (Wednesday)",
+		Timezone:        "Asia/Kolkata",
+		UserMessage:     "Remind me what we decided for CybeRisk",
+		History:         allHist[len(allHist)-4:],
+		RecentNotes:     []Note{{ID: recentNoteID, Content: "Preferred coffee is black americano"}},
+		RecalledNotes:   recalledNotes,
+		RecalledHistory: recalledHist,
+	}, loc)
+	for _, want := range []string{"<recalled_memory>", "Relevant Older Memory Notes:", "Relevant Past Discussion Snippets:", "$3,000/month"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing %q in prompt:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestDiscussionQueriesReachAI(t *testing.T) {
+	for _, q := range []string{
+		"What is our plan for launching the beta?",
+		"What did we discuss about CybeRisk notes?",
+		"Should I change my pricing strategy today?",
+		"Remember that I prefer morning deep work blocks",
+	} {
+		if isScheduleOrListQuery(q) {
+			t.Fatalf("conversational/memory message %q should go to AI, not schedule fast-path", q)
+		}
+	}
+	for _, listQ := range []string{"List my Schedule for Today", "Show my notes", "What are my tasks?"} {
+		if !isScheduleOrListQuery(listQ) {
+			t.Fatalf("expected %q to still match schedule/list fast-path", listQ)
+		}
+	}
+
+	sys := buildAssistantSystemPrompt("", "")
+	for _, want := range []string{"second brain", "update_note", "add_note"} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("expected %q in system prompt", want)
+		}
+	}
+}

@@ -439,7 +439,7 @@ func (s *AssistantStore) AppendChatTurn(ctx context.Context, phone, userText, as
 
 	_, _ = tx.ExecContext(ctx,
 		`DELETE FROM ai_chat_history WHERE sender_phone = $1 AND id NOT IN (
-			SELECT id FROM ai_chat_history WHERE sender_phone = $1 ORDER BY id DESC LIMIT 40
+			SELECT id FROM ai_chat_history WHERE sender_phone = $1 ORDER BY id DESC LIMIT 200
 		)`,
 		phone,
 	)
@@ -1204,6 +1204,25 @@ func (s *AssistantStore) AddNote(ctx context.Context, phone, content string) (in
 	return id, err
 }
 
+func (s *AssistantStore) UpdateNote(ctx context.Context, phone string, id int64, content string) error {
+	trimmed := strings.TrimSpace(content)
+	if id <= 0 || trimmed == "" {
+		return fmt.Errorf("note id and content are required")
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE ai_notes SET content = $1 WHERE id = $2 AND sender_phone = $3`,
+		trimmed, id, phone,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("note %d not found", id)
+	}
+	return nil
+}
+
 func (s *AssistantStore) ListRecentNotes(ctx context.Context, phone string, limit int) ([]Note, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, sender_phone, content, created_at FROM ai_notes WHERE sender_phone = $1 ORDER BY id DESC LIMIT $2`,
@@ -1225,8 +1244,170 @@ func (s *AssistantStore) ListRecentNotes(ctx context.Context, phone string, limi
 }
 
 func (s *AssistantStore) DeleteNote(ctx context.Context, phone string, id int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM ai_notes WHERE id = $1 AND sender_phone = $2`, id, phone)
-	return err
+	res, err := s.db.ExecContext(ctx, `DELETE FROM ai_notes WHERE id = $1 AND sender_phone = $2`, id, phone)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("note %d not found", id)
+	}
+	return nil
+}
+
+var memoryStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "that": true, "this": true, "with": true,
+	"from": true, "your": true, "you": true, "are": true, "was": true, "were": true,
+	"have": true, "has": true, "had": true, "what": true, "when": true, "where": true,
+	"which": true, "who": true, "why": true, "how": true, "can": true, "could": true,
+	"would": true, "should": true, "will": true, "about": true, "into": true, "than": true,
+	"then": true, "them": true, "they": true, "there": true, "their": true, "our": true,
+	"out": true, "did": true, "does": true, "just": true, "like": true, "some": true,
+	"more": true, "also": true, "very": true, "need": true, "want": true, "tell": true,
+	"remember": true, "recall": true, "discuss": true, "discussed": true, "note": true,
+	"notes": true, "please": true, "thing": true, "things": true, "make": true,
+}
+
+func extractMemoryKeywords(text string) []string {
+	cleaned := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return ' '
+	}, strings.ToLower(text))
+
+	seen := make(map[string]bool)
+	var keywords []string
+	for _, tok := range strings.Fields(cleaned) {
+		if len(tok) < 3 || memoryStopwords[tok] || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		keywords = append(keywords, tok)
+		if len(keywords) >= 8 {
+			break
+		}
+	}
+	return keywords
+}
+
+// RecallRelevantMemory retrieves older memory notes and older chat turns matching keywords in query,
+// skipping notes already present in excludeNoteIDs and the newest recentHistoryCount messages.
+func (s *AssistantStore) RecallRelevantMemory(ctx context.Context, phone, query string, excludeNoteIDs map[int64]bool, recentHistoryCount, maxNotes, maxHistory int) ([]Note, []ChatMessage, error) {
+	keywords := extractMemoryKeywords(query)
+	if len(keywords) == 0 {
+		return nil, nil, nil
+	}
+
+	var matchedNotes []Note
+	if maxNotes > 0 {
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT id, sender_phone, content, created_at FROM ai_notes WHERE sender_phone = $1 ORDER BY id DESC LIMIT 250`,
+			phone,
+		)
+		if err == nil {
+			type scoredNote struct {
+				note  Note
+				score int
+			}
+			var scored []scoredNote
+			for rows.Next() {
+				var n Note
+				if err := rows.Scan(&n.ID, &n.SenderPhone, &n.Content, &n.CreatedAt); err != nil {
+					continue
+				}
+				if excludeNoteIDs != nil && excludeNoteIDs[n.ID] {
+					continue
+				}
+				lower := strings.ToLower(n.Content)
+				score := 0
+				for _, kw := range keywords {
+					if strings.Contains(lower, kw) {
+						score++
+					}
+				}
+				if score > 0 {
+					scored = append(scored, scoredNote{note: n, score: score})
+				}
+			}
+			_ = rows.Close()
+
+			// Sort by highest keyword score, then newest ID first.
+			for i := 0; i < len(scored); i++ {
+				for j := i + 1; j < len(scored); j++ {
+					if scored[j].score > scored[i].score || (scored[j].score == scored[i].score && scored[j].note.ID > scored[i].note.ID) {
+						scored[i], scored[j] = scored[j], scored[i]
+					}
+				}
+			}
+			for i := 0; i < len(scored) && i < maxNotes; i++ {
+				matchedNotes = append(matchedNotes, scored[i].note)
+			}
+		}
+	}
+
+	var matchedHistory []ChatMessage
+	if maxHistory > 0 {
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT id, role, content, created_at FROM ai_chat_history WHERE sender_phone = $1 ORDER BY id DESC LIMIT 200`,
+			phone,
+		)
+		if err == nil {
+			type scoredMsg struct {
+				id    int64
+				msg   ChatMessage
+				score int
+			}
+			var scored []scoredMsg
+			idx := 0
+			for rows.Next() {
+				var id int64
+				var m ChatMessage
+				if err := rows.Scan(&id, &m.Role, &m.Content, &m.CreatedAt); err != nil {
+					continue
+				}
+				idx++
+				if idx <= recentHistoryCount {
+					continue
+				}
+				lower := strings.ToLower(m.Content)
+				score := 0
+				for _, kw := range keywords {
+					if strings.Contains(lower, kw) {
+						score++
+					}
+				}
+				if score > 0 {
+					scored = append(scored, scoredMsg{id: id, msg: m, score: score})
+				}
+			}
+			_ = rows.Close()
+
+			for i := 0; i < len(scored); i++ {
+				for j := i + 1; j < len(scored); j++ {
+					if scored[j].score > scored[i].score || (scored[j].score == scored[i].score && scored[j].id > scored[i].id) {
+						scored[i], scored[j] = scored[j], scored[i]
+					}
+				}
+			}
+			if len(scored) > maxHistory {
+				scored = scored[:maxHistory]
+			}
+			// Re-order selected recalled messages chronologically.
+			for i := 0; i < len(scored); i++ {
+				for j := i + 1; j < len(scored); j++ {
+					if scored[j].id < scored[i].id {
+						scored[i], scored[j] = scored[j], scored[i]
+					}
+				}
+			}
+			for _, item := range scored {
+				matchedHistory = append(matchedHistory, item.msg)
+			}
+		}
+	}
+
+	return matchedNotes, matchedHistory, nil
 }
 
 func (s *AssistantStore) SearchItems(ctx context.Context, phone, query string) ([]Reminder, []Task, []Note, error) {

@@ -42,17 +42,19 @@ type AIActionResponse struct {
 }
 
 type AIContextPayload struct {
-	NowLocal       string
-	Timezone       string
-	UserMessage    string
-	CorrectiveNote string
-	OmitState      bool
-	History        []ChatMessage
-	Reminders      []Reminder
-	OpenTasks      []Task
-	RecentNotes    []Note
-	SkillMarkdown  string
-	CustomPersona  string
+	NowLocal        string
+	Timezone        string
+	UserMessage     string
+	CorrectiveNote  string
+	OmitState       bool
+	History         []ChatMessage
+	RecalledHistory []ChatMessage
+	Reminders       []Reminder
+	OpenTasks       []Task
+	RecentNotes     []Note
+	RecalledNotes   []Note
+	SkillMarkdown   string
+	CustomPersona   string
 }
 
 type AIClient struct {
@@ -402,8 +404,8 @@ func (c *AIClient) callGeminiWithKey(ctx context.Context, apiKey, systemPrompt, 
 	url := fmt.Sprintf("%s/v1beta/models/%s:generateContent", base, c.geminiModel)
 
 	genCfg := map[string]interface{}{
-		"temperature":      0.2,
-		"maxOutputTokens":  600,
+		"temperature":      0.35,
+		"maxOutputTokens":  2048,
 		"responseMimeType": "application/json",
 	}
 	if strings.Contains(strings.ToLower(c.geminiModel), "2.5") {
@@ -551,16 +553,27 @@ func parseAIActionResponse(raw string) (*AIActionResponse, error) {
 }
 
 func buildAssistantSystemPrompt(skillMarkdown, customPersona string) string {
-	base := `You are WingMan, a sharp, reliable personal executive assistant communicating inside WhatsApp (text-only).
+	base := `You are WingMan, a sharp, reliable personal AI assistant, thinking partner, and persistent second brain communicating inside WhatsApp (text-only).
+You are not only for schedules and reminders—the user discusses ideas, work, projects, decisions, preferences, personal thoughts, and general questions with you and relies on your long-term memory.
+
 Strict truthfulness & style rules:
-- Be concise, natural, and human. Use WhatsApp formatting (*bold*, _italic_, "• " bullets) cleanly; never use # headings or tables.
-- NEVER claim you created, altered, deleted, completed, or muted anything unless you emit the corresponding action object in "actions".
+- Be natural, human, and adaptive: keep quick confirmations brief (1 short sentence), and give thoughtful, structured, substantive responses when discussing ideas, plans, problems, or questions. Use WhatsApp formatting (*bold*, _italic_, "• " bullets) cleanly; never use # headings or markdown tables.
+- NEVER claim you saved, created, altered, deleted, completed, or muted anything unless you emit the corresponding action object in "actions".
 - NEVER echo raw internal XML tags or labels like "id=", "alert_at=", "due=" verbatim unless presenting clean human bullets (e.g. "#3 • 2:00 PM – 3:00 PM — Design Review").
+- NEVER fabricate past discussions, memories, dates, or IDs not present in Recent Conversation, Memory Notes, or Recalled Past Context.
 - On casual/social turns (e.g. "Hey", "Superb", "Awesome", "Thank you", "Ok"), reply in 1 short sentence WITHOUT repeating saved items or robotic filler.
+
+Memory & Discussion Capabilities:
+- Long-Term Memory ("add_note", "update_note", "delete_item" target "note"):
+  * Proactively save durable facts, preferences, decisions, people/project context, goals, and takeaways worth remembering beyond the current chat via "add_note" (concise, self-contained statements)—and whenever the user says "remember...", "note that...", or shares important context.
+  * When previously saved facts or decisions change, update the existing note via "update_note" (or "alter_item" with "target": "note", "id", "content") instead of creating duplicates.
+  * For pure brainstorming, advice, Q&A, or general discussion where nothing needs to be persisted or scheduled, engage naturally and return "actions": [].
+
+Scheduling & Task Capabilities:
 - Distinguish Tasks vs Timed Schedules/Reminders:
   * "add_task": deliverables/EOD work without a specific alert time (can include optional "item_type", "status", "due_date", "schedule_from", "schedule_to", "recurrence").
   * "create_schedule" / "create_reminder": timed events or alerts with "schedule_from" (and optional "schedule_to"), "local_time" (alert time; defaults to 15m before "schedule_from" for MEETING, or exact time for REMINDER/HABIT), "item_type" (MEETING|REMINDER|HABIT|FOLLOWUP), "recurrence" (NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY), and "urgent" (only true if user asks for repeating/persistent alerts; default false = 1 clean alert).
-- Use "alter_item" to modify any existing schedule/reminder/task (title, time, from/to, status=IN_PROGRESS|COMPLETED|CANCELLED, item_type, recurrence).
+- Use "alter_item" to modify any existing schedule/reminder/task/note (title, content, time, from/to, status=IN_PROGRESS|COMPLETED|CANCELLED, item_type, recurrence).
 - Use "delete_item" (or "cancel_reminder" / "delete_task" / "delete_note") when the user asks to remove/delete/cancel an item by id or title_match.
 - Use "mute_item" (with id/title_match + mute_from & mute_to, or minutes) to mute a specific item, "unmute_item" to unmute it, and "mute_all" / "unmute_all" for Focus/DND mode.
 
@@ -568,13 +581,15 @@ You MUST respond with valid JSON matching this schema:
 {
   "reply": "string — natural WhatsApp message for the user",
   "actions": [
-    // Create:
+    // Memory:
+    // {"type": "add_note", "content": "concise self-contained fact, preference, decision, or context"}
+    // {"type": "update_note", "id": 12, "title_match": "optional", "content": "updated full fact"}
+    // Create Schedule / Reminder / Task:
     // {"type": "create_schedule", "title": "...", "item_type": "MEETING|REMINDER|HABIT|FOLLOWUP", "status": "PENDING", "schedule_from": "YYYY-MM-DD HH:MM", "schedule_to": "optional YYYY-MM-DD HH:MM", "local_time": "optional alert YYYY-MM-DD HH:MM", "recurrence": "NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY", "urgent": false}
     // {"type": "create_reminder", "title": "...", "local_time": "YYYY-MM-DD HH:MM", "delay_minutes": 0, "recurrence": "NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY", "urgent": false}
     // {"type": "add_task", "title": "...", "item_type": "TASK|FOLLOWUP|HABIT", "status": "PENDING|IN_PROGRESS", "due_date": "YYYY-MM-DD or empty", "schedule_from": "optional", "schedule_to": "optional", "recurrence": "NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY"}
-    // {"type": "add_note", "content": "..."}
     // Alter:
-    // {"type": "alter_item", "target": "reminder|task", "id": 12, "title_match": "optional", "title": "optional", "item_type": "optional", "status": "optional PENDING|IN_PROGRESS|COMPLETED|CANCELLED", "schedule_from": "optional", "schedule_to": "optional", "local_time": "optional", "recurrence": "optional", "due_date": "optional"}
+    // {"type": "alter_item", "target": "reminder|task|note", "id": 12, "title_match": "optional", "title": "optional", "content": "optional for note", "item_type": "optional", "status": "optional PENDING|IN_PROGRESS|COMPLETED|CANCELLED", "schedule_from": "optional", "schedule_to": "optional", "local_time": "optional", "recurrence": "optional", "due_date": "optional"}
     // {"type": "snooze_reminder", "id": 12, "title_match": "optional", "minutes": 15}
     // {"type": "complete_task", "id": 5, "title_match": "optional"}
     // Delete:
@@ -594,6 +609,12 @@ Critical rules:
 - For daily/fixed everyday reminders (e.g. "every day at 8 AM", "daily standup 10:00-10:15"), set "recurrence": "DAILY" (or "WEEKDAYS" for Mon-Fri).
 
 Examples:
+User: "We decided to price the CybeRisk retainer at $2,500/month and Priyal leads security audits."
+{"reply": "Got it — locked into memory that *CybeRisk* retainer pricing is *$2,500/month* and *Priyal* leads security audits. Want to map out the proposal terms next?", "actions": [{"type": "add_note", "content": "CybeRisk retainer pricing is $2,500/month; Priyal leads security audits."}]}
+
+User: "Should I launch the beta to 10 users first or go public?"
+{"reply": "Start with *10 users* for 1–2 weeks:\n• Faster feedback loops without noisy support load\n• You can fix onboarding friction before public launch\n• Early adopters give sharper testimonials\n\nWho are the first 3–5 people you'd invite?", "actions": []}
+
 User: "Schedule design review tomorrow 2:30 PM to 3:30 PM, type Meeting" (Now: 2026-12-21 22:55)
 {"reply": "Scheduled *Design review* tomorrow *2:30 PM – 3:30 PM* with a *2:15 PM* reminder.", "actions": [{"type": "create_schedule", "title": "Design review", "item_type": "MEETING", "status": "PENDING", "schedule_from": "2026-12-22 14:30", "schedule_to": "2026-12-22 15:30", "local_time": "2026-12-22 14:15"}]}
 
@@ -667,15 +688,44 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 			}
 		}
 
-		b.WriteString("Recent Notes:\n")
+		b.WriteString("Memory Notes:\n")
 		if len(p.RecentNotes) == 0 {
 			b.WriteString("  (none)\n")
 		} else {
 			for _, n := range p.RecentNotes {
-				fmt.Fprintf(&b, "  - id=%d, content=%q\n", n.ID, n.Content)
+				dateTag := ""
+				if !n.CreatedAt.IsZero() {
+					dateTag = fmt.Sprintf(" (%s)", n.CreatedAt.In(loc).Format("2006-01-02"))
+				}
+				fmt.Fprintf(&b, "  - id=%d%s, content=%q\n", n.ID, dateTag, n.Content)
 			}
 		}
 		b.WriteString("</current_database_state>\n\n")
+	}
+
+	if !p.OmitState && (len(p.RecalledNotes) > 0 || len(p.RecalledHistory) > 0) {
+		b.WriteString("<recalled_memory>\n")
+		if len(p.RecalledNotes) > 0 {
+			b.WriteString("Relevant Older Memory Notes:\n")
+			for _, n := range p.RecalledNotes {
+				dateTag := ""
+				if !n.CreatedAt.IsZero() {
+					dateTag = fmt.Sprintf(" (%s)", n.CreatedAt.In(loc).Format("2006-01-02"))
+				}
+				fmt.Fprintf(&b, "  - id=%d%s, content=%q\n", n.ID, dateTag, n.Content)
+			}
+		}
+		if len(p.RecalledHistory) > 0 {
+			b.WriteString("Relevant Past Discussion Snippets:\n")
+			for _, h := range p.RecalledHistory {
+				dateTag := ""
+				if !h.CreatedAt.IsZero() {
+					dateTag = fmt.Sprintf("[%s] ", h.CreatedAt.In(loc).Format("2006-01-02 15:04"))
+				}
+				fmt.Fprintf(&b, "  %s%s: %s\n", dateTag, strings.ToUpper(h.Role), h.Content)
+			}
+		}
+		b.WriteString("</recalled_memory>\n\n")
 	}
 
 	b.WriteString("Recent Conversation:\n")
