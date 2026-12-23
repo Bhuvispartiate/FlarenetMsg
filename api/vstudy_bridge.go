@@ -249,6 +249,8 @@ func normalizeVStudySection(raw string) string {
 		return "timetable"
 	case "course", "courses", "assignments", "session_plan":
 		return "courses"
+	case "curriculum", "degree", "core", "elective":
+		return "curriculum"
 	case "marks", "grades", "cgpa", "results":
 		return "results"
 	case "fee", "fees", "wallet", "wallets":
@@ -460,6 +462,10 @@ func (v *VStudyService) TryFastCommand(ctx context.Context, text string, nowLoca
 		return v.formatTransportReply(ctx), true
 	case u == "pending assignments" || u == "my assignments" || u == "assignments":
 		return v.formatAssignmentsReply(ctx), true
+	case u == "curriculum" || u == "my curriculum" || u == "degree progress" || u == "course progress" || u == "pending courses" || u == "completed courses":
+		return v.formatCurriculumReply(ctx, ""), true
+	case u == "program core" || u == "program elective" || u == "program electives" || u == "university core" || u == "university elective" || u == "university electives":
+		return v.formatCurriculumReply(ctx, u), true
 	case u == "vstudy status" || u == "vstudy health":
 		return v.formatHealthReply(ctx), true
 	}
@@ -486,8 +492,8 @@ func (v *VStudyService) formatAttendanceReply(ctx context.Context) string {
 				Present    *int    `json:"present_sessions"`
 				Total      *int    `json:"total_sessions"`
 				Risk       string  `json:"risk"`
-				CanMiss75  int     `json:"can_miss_75"`
-				Need75     int     `json:"need_for_75"`
+				CanMiss80  int     `json:"can_miss_80"`
+				Need80     int     `json:"need_for_80"`
 			} `json:"courses"`
 		} `json:"cycles"`
 	}
@@ -495,7 +501,7 @@ func (v *VStudyService) formatAttendanceReply(ctx context.Context) string {
 		return "⚠️ Could not parse VStudy attendance data."
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "📊 *VStudy Attendance* (Avg: *%.1f%%*)\n", doc.OverallAvg)
+	fmt.Fprintf(&b, "📊 *VStudy Attendance* (Min: *80%%* | Avg: *%.1f%%*)\n", doc.OverallAvg)
 	for _, cyc := range doc.Cycles {
 		if len(cyc.Courses) == 0 {
 			continue
@@ -513,16 +519,115 @@ func (v *VStudyService) formatAttendanceReply(ctx context.Context) string {
 				counts = fmt.Sprintf(" (%d/%d)", *c.Present, *c.Total)
 			}
 			hint := ""
-			if c.Need75 > 0 {
-				hint = fmt.Sprintf(" — need %d for 75%%", c.Need75)
-			} else if c.CanMiss75 > 0 {
-				hint = fmt.Sprintf(" — can miss %d", c.CanMiss75)
+			if c.Need80 > 0 {
+				hint = fmt.Sprintf(" — need %d for 80%%", c.Need80)
+			} else if c.CanMiss80 > 0 {
+				hint = fmt.Sprintf(" — can miss %d", c.CanMiss80)
 			}
 			name := c.CourseName
 			if name == "" {
 				name = c.CourseCode
 			}
 			fmt.Fprintf(&b, "%s *%s* %.1f%%%s%s\n", badge, name, c.Pct, counts, hint)
+		}
+	}
+	if age := formatSyncAge(entry.SyncedAt, v.loc); age != "" {
+		fmt.Fprintf(&b, "\n_%s_", age)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (v *VStudyService) formatCurriculumReply(ctx context.Context, filter string) string {
+	entry, err := v.FetchSection(ctx, "curriculum", "")
+	if err != nil || entry == nil {
+		return v.missingCacheMsg("curriculum")
+	}
+	type currCourse struct {
+		Code    string      `json:"code"`
+		Name    string      `json:"name"`
+		Credits interface{} `json:"credits"`
+		Grade   string      `json:"grade"`
+	}
+	var doc struct {
+		ProgramName     string      `json:"program_name"`
+		RegulationYear  interface{} `json:"regulation_year"`
+		CGPA            interface{} `json:"cgpa"`
+		CreditsEarned   interface{} `json:"credits_earned"`
+		CreditsRequired interface{} `json:"credits_required"`
+		Categories      []struct {
+			Key               string       `json:"key"`
+			Title             string       `json:"title"`
+			RequiredCourses   int          `json:"required_courses"`
+			CompletedCount    int          `json:"completed_count"`
+			InProgressCount   int          `json:"in_progress_count"`
+			RemainingRequired int          `json:"remaining_required"`
+			PoolTotal         int          `json:"pool_total"`
+			CGPA              interface{}  `json:"cgpa"`
+			Completed         []currCourse `json:"completed"`
+			InProgress        []currCourse `json:"in_progress"`
+			Pending           []currCourse `json:"pending"`
+		} `json:"categories"`
+	}
+	if err := json.Unmarshal([]byte(entry.Payload), &doc); err != nil {
+		return "⚠️ Could not parse VStudy curriculum data."
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "🎓 *%s* (Reg %v)\n• Credits: *%v / %v* | CGPA: *%v*\n",
+		doc.ProgramName, doc.RegulationYear, doc.CreditsEarned, doc.CreditsRequired, doc.CGPA)
+
+	cleanFilter := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(filter)), "s")
+	for _, cat := range doc.Categories {
+		if cleanFilter != "" && !strings.Contains(strings.ToLower(cat.Title), cleanFilter) && !strings.Contains(strings.ToLower(cat.Key), strings.ReplaceAll(cleanFilter, " ", "_")) {
+			continue
+		}
+		cgpaTxt := ""
+		if cat.CGPA != nil {
+			cgpaTxt = fmt.Sprintf(" | CGPA %v", cat.CGPA)
+		}
+		fmt.Fprintf(&b, "\n*%s* — *%d/%d* done (%d in progress, %d left to finish)%s\n",
+			cat.Title, cat.CompletedCount, cat.RequiredCourses, cat.InProgressCount, cat.RemainingRequired, cgpaTxt)
+
+		if len(cat.Completed) > 0 {
+			var compCodes []string
+			for _, c := range cat.Completed {
+				if c.Grade != "" {
+					compCodes = append(compCodes, fmt.Sprintf("%s (%s)", c.Code, c.Grade))
+				} else {
+					compCodes = append(compCodes, c.Code)
+				}
+			}
+			fmt.Fprintf(&b, "• ✅ Completed: %s\n", strings.Join(compCodes, ", "))
+		}
+		if len(cat.InProgress) > 0 {
+			var ipCodes []string
+			for _, c := range cat.InProgress {
+				ipCodes = append(ipCodes, c.Code)
+			}
+			fmt.Fprintf(&b, "• ⏳ In Progress: %s\n", strings.Join(ipCodes, ", "))
+		}
+		if len(cat.Pending) > 0 {
+			limit := 6
+			if cleanFilter != "" {
+				limit = 15
+			}
+			var pendItems []string
+			for i, c := range cat.Pending {
+				if i >= limit {
+					pendItems = append(pendItems, fmt.Sprintf("+%d more", len(cat.Pending)-limit))
+					break
+				}
+				if cleanFilter != "" {
+					pendItems = append(pendItems, fmt.Sprintf("%s %s", c.Code, c.Name))
+				} else {
+					pendItems = append(pendItems, c.Code)
+				}
+			}
+			if cleanFilter != "" {
+				fmt.Fprintf(&b, "• 📋 Pending Pool (%d total):\n  - %s\n", len(cat.Pending), strings.Join(pendItems, "\n  - "))
+			} else {
+				fmt.Fprintf(&b, "• 📋 Pending (%d in pool): %s\n", len(cat.Pending), strings.Join(pendItems, ", "))
+			}
 		}
 	}
 	if age := formatSyncAge(entry.SyncedAt, v.loc); age != "" {
@@ -1138,6 +1243,9 @@ func (a *AssistantService) preloadVStudyContext(ctx context.Context, userText st
 
 	if strings.Contains(lower, "attendance") || strings.Contains(lower, "bunk") || strings.Contains(lower, "skip class") || strings.Contains(lower, "75%") || strings.Contains(lower, "80%") {
 		add("attendance")
+	}
+	if strings.Contains(lower, "curriculum") || strings.Contains(lower, "program core") || strings.Contains(lower, "program elective") || strings.Contains(lower, "university core") || strings.Contains(lower, "university elective") || strings.Contains(lower, "pending course") || strings.Contains(lower, "completed course") || strings.Contains(lower, "aids") || strings.Contains(lower, "degree") || strings.Contains(lower, "credits left") {
+		add("curriculum")
 	}
 	if strings.Contains(lower, "timetable") || strings.Contains(lower, "classes") || strings.Contains(lower, "next class") || strings.Contains(lower, "holiday") || strings.Contains(lower, "exam") || strings.Contains(lower, "hall ticket") {
 		add("timetable")

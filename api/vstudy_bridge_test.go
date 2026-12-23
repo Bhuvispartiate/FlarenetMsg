@@ -43,7 +43,7 @@ func TestVStudyStoreAndFastCommands(t *testing.T) {
 						"present_sessions":      18,
 						"total_sessions":        25,
 						"risk":                  "CRITICAL",
-						"need_for_75":           3,
+						"need_for_80":           10,
 					},
 				},
 			},
@@ -123,12 +123,42 @@ func TestVStudyStoreAndFastCommands(t *testing.T) {
 		t.Fatalf("UpsertCache(courses) failed: %v", err)
 	}
 
+	currPayload, _ := json.Marshal(map[string]interface{}{
+		"program_name":     "B.Tech - Artificial Intelligence and Data Science",
+		"regulation_year":  2025,
+		"cgpa":             9.0,
+		"credits_earned":   56,
+		"credits_required": 192,
+		"categories": []map[string]interface{}{
+			{
+				"key":                "PROGRAM_CORE",
+				"title":              "Program Core",
+				"required_courses":   27,
+				"completed_count":    9,
+				"in_progress_count":  2,
+				"remaining_required": 18,
+				"cgpa":               9.22,
+				"completed":          []map[string]interface{}{{"code": "CSA02", "name": "C PROGRAMMING", "grade": "S"}},
+				"in_progress":        []map[string]interface{}{{"code": "CSA06", "name": "DAA"}},
+				"pending":            []map[string]interface{}{{"code": "CSA09", "name": "PROGRAMMING IN JAVA"}},
+			},
+		},
+	})
+	if err := vs.UpsertCache(ctx, "curriculum", string(currPayload), now); err != nil {
+		t.Fatalf("UpsertCache(curriculum) failed: %v", err)
+	}
+
 	svc := NewVStudyService(vs, nil, loc)
 	nowLocal := time.Date(2026, 12, 23, 8, 0, 0, 0, loc)
 
 	reply, ok := svc.TryFastCommand(ctx, "my attendance", nowLocal)
-	if !ok || !strings.Contains(reply, "Design and Analysis of Algorithms") || !strings.Contains(reply, "need 3 for 75%") {
+	if !ok || !strings.Contains(reply, "Design and Analysis of Algorithms") || !strings.Contains(reply, "need 10 for 80%") {
 		t.Fatalf("unexpected attendance reply (ok=%v):\n%s", ok, reply)
+	}
+
+	reply, ok = svc.TryFastCommand(ctx, "program core", nowLocal)
+	if !ok || !strings.Contains(reply, "Program Core") || !strings.Contains(reply, "CSA09 PROGRAMMING IN JAVA") {
+		t.Fatalf("unexpected curriculum reply (ok=%v):\n%s", ok, reply)
 	}
 
 	reply, ok = svc.TryFastCommand(ctx, "today classes", nowLocal)

@@ -362,7 +362,7 @@ func (s *MCPService) toolDefinitions(readOnlyCaller bool) []map[string]interface
 		},
 		{
 			"name":        "query_vstudy",
-			"description": "Read synced Saveetha VStudy student portal digests from Neon (today, timetable, attendance, courses, course, results, fees, notices, notifications, od, transport, credentials, profile, health).",
+			"description": "Read synced Saveetha VStudy student portal digests from Neon (today, timetable, attendance, courses, course, curriculum, results, fees, notices, notifications, od, transport, credentials, profile, health).",
 			"inputSchema": map[string]interface{}{
 				"type":     "object",
 				"required": []string{"section"},
