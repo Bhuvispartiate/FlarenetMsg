@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,19 +36,21 @@ type InboxMessage struct {
 }
 
 type ChatLabel struct {
-	ID            int64     `json:"id"`
-	InstanceName  string    `json:"instance_name"`
-	ChatJID       string    `json:"chat_jid"`
-	ChatName      string    `json:"chat_name"`
-	ChatType      string    `json:"chat_type"` // DM | GROUP
-	Label         string    `json:"label"`
-	Priority      string    `json:"priority"` // HIGH | MEDIUM | LOW
-	Tags          string    `json:"tags"`
-	Summary       string    `json:"summary"`
-	AutoLabeled   bool      `json:"auto_labeled"`
-	MessageCount  int       `json:"message_count"`
-	LastMessageAt time.Time `json:"last_message_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID                int64     `json:"id"`
+	InstanceName      string    `json:"instance_name"`
+	ChatJID           string    `json:"chat_jid"`
+	ChatName          string    `json:"chat_name"`
+	ChatType          string    `json:"chat_type"` // DM | GROUP
+	Label             string    `json:"label"`
+	Priority          string    `json:"priority"` // HIGH | MEDIUM | LOW
+	Tags              string    `json:"tags"`
+	Summary           string    `json:"summary"`
+	ContextDigest     string    `json:"context_digest"`
+	LastAnalyzedMsgID int64     `json:"last_analyzed_msg_id"`
+	AutoLabeled       bool      `json:"auto_labeled"`
+	MessageCount      int       `json:"message_count"`
+	LastMessageAt     time.Time `json:"last_message_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 type PendingSend struct {
@@ -205,6 +208,8 @@ func (s *MonitorStore) migrate() error {
 			priority VARCHAR(16) NOT NULL DEFAULT 'MEDIUM',
 			tags TEXT NOT NULL DEFAULT '',
 			summary TEXT NOT NULL DEFAULT '',
+			context_digest TEXT NOT NULL DEFAULT '',
+			last_analyzed_msg_id BIGINT NOT NULL DEFAULT 0,
 			auto_labeled BOOLEAN NOT NULL DEFAULT FALSE,
 			message_count INT NOT NULL DEFAULT 0,
 			last_message_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -231,15 +236,33 @@ func (s *MonitorStore) migrate() error {
 			return fmt.Errorf("monitor migration failed: %w", err)
 		}
 	}
-	return s.ensureInboxChatNameColumn()
+	return s.ensureSchemaColumns()
 }
 
-func (s *MonitorStore) ensureInboxChatNameColumn() error {
+func (s *MonitorStore) ensureSchemaColumns() error {
+	cols := []struct {
+		table  string
+		col    string
+		colDef string
+	}{
+		{"wa_inbox_messages", "chat_name", "VARCHAR(255) NOT NULL DEFAULT ''"},
+		{"wa_chat_labels", "context_digest", "TEXT NOT NULL DEFAULT ''"},
+		{"wa_chat_labels", "last_analyzed_msg_id", "BIGINT NOT NULL DEFAULT 0"},
+	}
+	for _, c := range cols {
+		if err := s.ensureColumn(c.table, c.col, c.colDef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *MonitorStore) ensureColumn(table, col, colDef string) error {
 	if !s.isSQLite {
-		_, err := s.db.Exec(`ALTER TABLE wa_inbox_messages ADD COLUMN IF NOT EXISTS chat_name VARCHAR(255) NOT NULL DEFAULT ''`)
+		_, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s`, table, col, colDef))
 		return err
 	}
-	rows, err := s.db.Query(`PRAGMA table_info(wa_inbox_messages)`)
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
 		return err
 	}
@@ -250,7 +273,7 @@ func (s *MonitorStore) ensureInboxChatNameColumn() error {
 		var notnull int
 		var dflt sql.NullString
 		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && strings.EqualFold(name, "chat_name") {
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && strings.EqualFold(name, col) {
 			exists = true
 			break
 		}
@@ -259,7 +282,7 @@ func (s *MonitorStore) ensureInboxChatNameColumn() error {
 	if exists {
 		return nil
 	}
-	_, err = s.db.Exec(`ALTER TABLE wa_inbox_messages ADD COLUMN chat_name VARCHAR(255) NOT NULL DEFAULT ''`)
+	_, err = s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, colDef))
 	return err
 }
 
@@ -469,17 +492,19 @@ func (s *MonitorStore) SetChatLabel(ctx context.Context, lbl ChatLabel) error {
 	now := time.Now().UTC()
 
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO wa_chat_labels (instance_name, chat_jid, chat_name, chat_type, label, priority, tags, summary, auto_labeled, last_message_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+		INSERT INTO wa_chat_labels (instance_name, chat_jid, chat_name, chat_type, label, priority, tags, summary, context_digest, last_analyzed_msg_id, auto_labeled, last_message_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)
 		ON CONFLICT (instance_name, chat_jid) DO UPDATE SET
 			chat_name = CASE WHEN EXCLUDED.chat_name <> '' THEN EXCLUDED.chat_name ELSE wa_chat_labels.chat_name END,
 			label = EXCLUDED.label,
 			priority = EXCLUDED.priority,
 			tags = CASE WHEN EXCLUDED.tags <> '' THEN EXCLUDED.tags ELSE wa_chat_labels.tags END,
 			summary = CASE WHEN EXCLUDED.summary <> '' THEN EXCLUDED.summary ELSE wa_chat_labels.summary END,
+			context_digest = CASE WHEN EXCLUDED.context_digest <> '' THEN EXCLUDED.context_digest ELSE wa_chat_labels.context_digest END,
+			last_analyzed_msg_id = CASE WHEN EXCLUDED.last_analyzed_msg_id > wa_chat_labels.last_analyzed_msg_id THEN EXCLUDED.last_analyzed_msg_id ELSE wa_chat_labels.last_analyzed_msg_id END,
 			auto_labeled = EXCLUDED.auto_labeled,
 			updated_at = EXCLUDED.updated_at`,
-		inst, chatJID, strings.TrimSpace(lbl.ChatName), chatType, labelVal, prio, tags, summary, lbl.AutoLabeled, now,
+		inst, chatJID, strings.TrimSpace(lbl.ChatName), chatType, labelVal, prio, tags, summary, strings.TrimSpace(lbl.ContextDigest), lbl.LastAnalyzedMsgID, lbl.AutoLabeled, now,
 	)
 	return err
 }
@@ -509,7 +534,7 @@ func (s *MonitorStore) ListChatLabels(ctx context.Context, instanceName, labelFi
 	}
 	limPH := add(limit)
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT id, instance_name, chat_jid, chat_name, chat_type, label, priority, tags, summary, auto_labeled, message_count, last_message_at, updated_at
+		SELECT id, instance_name, chat_jid, chat_name, chat_type, label, priority, tags, summary, context_digest, last_analyzed_msg_id, auto_labeled, message_count, last_message_at, updated_at
 		FROM wa_chat_labels %s
 		ORDER BY last_message_at DESC, id DESC LIMIT %s`, wc, limPH), args...)
 	if err != nil {
@@ -520,11 +545,105 @@ func (s *MonitorStore) ListChatLabels(ctx context.Context, instanceName, labelFi
 	var out []ChatLabel
 	for rows.Next() {
 		var c ChatLabel
-		if err := rows.Scan(&c.ID, &c.InstanceName, &c.ChatJID, &c.ChatName, &c.ChatType, &c.Label, &c.Priority, &c.Tags, &c.Summary, &c.AutoLabeled, &c.MessageCount, &c.LastMessageAt, &c.UpdatedAt); err == nil {
+		if err := rows.Scan(&c.ID, &c.InstanceName, &c.ChatJID, &c.ChatName, &c.ChatType, &c.Label, &c.Priority, &c.Tags, &c.Summary, &c.ContextDigest, &c.LastAnalyzedMsgID, &c.AutoLabeled, &c.MessageCount, &c.LastMessageAt, &c.UpdatedAt); err == nil {
 			out = append(out, c)
 		}
 	}
 	return out, rows.Err()
+}
+
+// ListChatsNeedingAnalysis returns chats whose newest stored inbox message exceeds last_analyzed_msg_id.
+func (s *MonitorStore) ListChatsNeedingAnalysis(ctx context.Context, instanceName string, limit int) ([]ChatLabel, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	var args []interface{}
+	whereInst := ""
+	if strings.TrimSpace(instanceName) != "" {
+		args = append(args, strings.TrimSpace(instanceName))
+		whereInst = "LOWER(c.instance_name) = LOWER($1) AND "
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT c.id, c.instance_name, c.chat_jid, c.chat_name, c.chat_type, c.label, c.priority, c.tags, c.summary, c.context_digest, c.last_analyzed_msg_id, c.auto_labeled, c.message_count, c.last_message_at, c.updated_at
+		FROM wa_chat_labels c
+		WHERE %sEXISTS (
+			SELECT 1 FROM wa_inbox_messages m
+			WHERE LOWER(m.instance_name) = LOWER(c.instance_name)
+			  AND m.chat_jid = c.chat_jid
+			  AND m.id > c.last_analyzed_msg_id
+		)
+		ORDER BY c.last_message_at DESC, c.id DESC
+		LIMIT $%d`, whereInst, len(args)), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ChatLabel
+	for rows.Next() {
+		var c ChatLabel
+		if err := rows.Scan(&c.ID, &c.InstanceName, &c.ChatJID, &c.ChatName, &c.ChatType, &c.Label, &c.Priority, &c.Tags, &c.Summary, &c.ContextDigest, &c.LastAnalyzedMsgID, &c.AutoLabeled, &c.MessageCount, &c.LastMessageAt, &c.UpdatedAt); err == nil {
+			out = append(out, c)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ListInboxMessagesAfterID returns up to limit chronological messages for a chat newer than afterID
+// (or the latest limit chronological messages when afterID <= 0).
+func (s *MonitorStore) ListInboxMessagesAfterID(ctx context.Context, instanceName, chatJID string, afterID int64, limit int) ([]InboxMessage, error) {
+	if limit <= 0 {
+		limit = 40
+	}
+	if limit > 150 {
+		limit = 150
+	}
+	var query string
+	var args []interface{}
+	if afterID <= 0 {
+		query = `
+			SELECT id, instance_name, message_id, chat_jid, chat_name, sender_jid, sender_phone, sender_name,
+			       is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason, created_at
+			FROM (
+				SELECT id, instance_name, message_id, chat_jid, chat_name, sender_jid, sender_phone, sender_name,
+				       is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason, created_at
+				FROM wa_inbox_messages
+				WHERE LOWER(instance_name) = LOWER($1) AND chat_jid = $2
+				ORDER BY id DESC LIMIT $3
+			) sub
+			ORDER BY id ASC`
+		args = []interface{}{instanceName, chatJID, limit}
+	} else {
+		query = `
+			SELECT id, instance_name, message_id, chat_jid, chat_name, sender_jid, sender_phone, sender_name,
+			       is_group, is_from_me, message_type, body, msg_timestamp, alert_sent, alert_reason, created_at
+			FROM wa_inbox_messages
+			WHERE LOWER(instance_name) = LOWER($1) AND chat_jid = $2 AND id > $3
+			ORDER BY id ASC LIMIT $4`
+		args = []interface{}{instanceName, chatJID, afterID, limit}
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var msgs []InboxMessage
+	for rows.Next() {
+		var m InboxMessage
+		if err := rows.Scan(
+			&m.ID, &m.InstanceName, &m.MessageID, &m.ChatJID, &m.ChatName, &m.SenderJID,
+			&m.SenderPhone, &m.SenderName, &m.IsGroup, &m.IsFromMe, &m.MessageType,
+			&m.Body, &m.Timestamp, &m.AlertSent, &m.AlertReason, &m.CreatedAt,
+		); err == nil {
+			msgs = append(msgs, m)
+		}
+	}
+	return msgs, rows.Err()
 }
 
 func (s *MonitorStore) FindMatchingChat(ctx context.Context, instanceName, query string) (*ChatLabel, error) {
@@ -970,19 +1089,31 @@ func (s *MonitorStore) DeleteRule(ctx context.Context, id int64) error {
 	return nil
 }
 
+type dirtyChatState struct {
+	instanceName string
+	chatJID      string
+	pendingCount int
+	firstAt      time.Time
+	lastAt       time.Time
+}
+
 type MonitorService struct {
-	store         *MonitorStore
-	hub           *InboxHub
-	im            *InstanceManager
-	assistant     *AssistantService
-	alertMode     string // smart | rules | all_dm | off
-	envKeywords   []string
-	aiTriage      bool
-	readOnlyNames map[string]bool
-	chatNameMu    sync.RWMutex
-	chatNameCache map[string]string
-	labelMu       sync.Mutex
-	labelingInRun map[string]bool
+	store           *MonitorStore
+	hub             *InboxHub
+	im              *InstanceManager
+	assistant       *AssistantService
+	alertMode       string // smart | rules | all_dm | off
+	envKeywords     []string
+	aiTriage        bool
+	readOnlyNames   map[string]bool
+	chatNameMu      sync.RWMutex
+	chatNameCache   map[string]string
+	labelMu         sync.Mutex
+	labelingInRun   map[string]bool
+	dirtyMu         sync.Mutex
+	dirtyChats      map[string]dirtyChatState
+	analyzeWakeCh   chan struct{}
+	analyzeDebounce time.Duration
 }
 
 func parseReadOnlyInstanceSet(raw string) map[string]bool {
@@ -1014,17 +1145,26 @@ func NewMonitorService(store *MonitorStore, hub *InboxHub, im *InstanceManager, 
 		}
 	}
 	aiTriage := strings.EqualFold(strings.TrimSpace(os.Getenv("MONITOR_AI_TRIAGE")), "true")
+	debounce := 90 * time.Second
+	if rawSec := strings.TrimSpace(os.Getenv("MONITOR_ANALYZE_DEBOUNCE_SEC")); rawSec != "" {
+		if sec, err := strconv.Atoi(rawSec); err == nil && sec >= 5 {
+			debounce = time.Duration(sec) * time.Second
+		}
+	}
 	return &MonitorService{
-		store:         store,
-		hub:           hub,
-		im:            im,
-		assistant:     assistant,
-		alertMode:     mode,
-		envKeywords:   kw,
-		aiTriage:      aiTriage,
-		readOnlyNames: parseReadOnlyInstanceSet(os.Getenv("READONLY_INSTANCES")),
-		chatNameCache: make(map[string]string),
-		labelingInRun: make(map[string]bool),
+		store:           store,
+		hub:             hub,
+		im:              im,
+		assistant:       assistant,
+		alertMode:       mode,
+		envKeywords:     kw,
+		aiTriage:        aiTriage,
+		readOnlyNames:   parseReadOnlyInstanceSet(os.Getenv("READONLY_INSTANCES")),
+		chatNameCache:   make(map[string]string),
+		labelingInRun:   make(map[string]bool),
+		dirtyChats:      make(map[string]dirtyChatState),
+		analyzeWakeCh:   make(chan struct{}, 1),
+		analyzeDebounce: debounce,
 	}
 }
 
@@ -1134,7 +1274,9 @@ func (m *MonitorService) isOwnInstanceOrEcho(senderPhone, body string) bool {
 	m.im.mu.RLock()
 	defer m.im.mu.RUnlock()
 	for _, wm := range m.im.instances {
-		if wm == nil {
+		// Only ignore non-read-only bot instances (e.g. WingMan) so Main Account's own IsFromMe replies
+		// to external contacts/groups are still captured for full two-sided conversation context.
+		if wm == nil || wm.IsReadOnly() {
 			continue
 		}
 		wm.mu.RLock()
@@ -1145,6 +1287,39 @@ func (m *MonitorService) isOwnInstanceOrEcho(senderPhone, body string) bool {
 		}
 		if parsed, err := types.ParseJID(jidStr); err == nil && parsed.User != "" {
 			if normalizePhone(parsed.User) == normSender {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *MonitorService) isBotChatJID(chatJID string) bool {
+	if m == nil || m.im == nil || strings.TrimSpace(chatJID) == "" || strings.HasSuffix(chatJID, "@g.us") {
+		return false
+	}
+	parsedChat, err := types.ParseJID(chatJID)
+	if err != nil || parsedChat.User == "" {
+		return false
+	}
+	chatPhone := normalizePhone(parsedChat.User)
+	if chatPhone == "" {
+		return false
+	}
+	m.im.mu.RLock()
+	defer m.im.mu.RUnlock()
+	for _, wm := range m.im.instances {
+		if wm == nil || wm.IsReadOnly() {
+			continue
+		}
+		wm.mu.RLock()
+		jidStr := wm.connectedJID
+		wm.mu.RUnlock()
+		if jidStr == "" {
+			continue
+		}
+		if parsedBot, err := types.ParseJID(jidStr); err == nil && parsedBot.User != "" {
+			if normalizePhone(parsedBot.User) == chatPhone {
 				return true
 			}
 		}
@@ -1175,8 +1350,8 @@ func (m *MonitorService) HandleReadOnlyMessage(wm *WhatsAppManager, evt *events.
 		senderPhone = normalizePhone(evt.Info.Sender.User)
 	}
 
-	// Never ingest or alert on messages sent by WingMan (or any other local instance) to break alert loops.
-	if m.isOwnInstanceOrEcho(senderPhone, body) {
+	// Never ingest or alert on WingMan messages, direct chats with WingMan, or alert echoes.
+	if m.isOwnInstanceOrEcho(senderPhone, body) || m.isBotChatJID(evt.Info.Chat.String()) {
 		return
 	}
 
@@ -1219,10 +1394,8 @@ func (m *MonitorService) HandleReadOnlyMessage(wm *WhatsAppManager, evt *events.
 	// Publish to real-time SSE & MCP watchers immediately.
 	m.hub.Publish(msg)
 
-	// Periodically auto-label chat in the background when enough history accumulates.
-	if m.assistant != nil && m.assistant.ai != nil && m.assistant.ai.IsConfigured() {
-		go m.maybeAutoLabelChat(msg.InstanceName, msg.ChatJID)
-	}
+	// Queue chat for continuous 24x7 rolling context analysis + auto-labeling + OKF memory sync.
+	m.MarkChatDirty(msg.InstanceName, msg.ChatJID)
 
 	if msg.IsFromMe || time.Since(ts) > maxOfflineMessageAge || m.alertMode == "off" {
 		return
@@ -1231,36 +1404,143 @@ func (m *MonitorService) HandleReadOnlyMessage(wm *WhatsAppManager, evt *events.
 	m.evaluateAndAlert(ctx, msg)
 }
 
-func (m *MonitorService) maybeAutoLabelChat(instanceName, chatJID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	all, err := m.store.ListChatLabels(ctx, instanceName, "", 200)
-	if err != nil {
+// MarkChatDirty queues a Main Account chat for debounced 24x7 rolling context analysis
+// without triggering any Neon Postgres polling when idle.
+func (m *MonitorService) MarkChatDirty(instanceName, chatJID string) {
+	if m == nil || strings.TrimSpace(chatJID) == "" {
 		return
 	}
-	for _, c := range all {
-		if c.ChatJID != chatJID {
-			continue
+	inst := strings.TrimSpace(instanceName)
+	if inst == "" {
+		inst = "Bhuvi"
+	}
+	key := strings.ToLower(inst) + "|" + chatJID
+	now := time.Now()
+
+	m.dirtyMu.Lock()
+	if m.dirtyChats == nil {
+		m.dirtyChats = make(map[string]dirtyChatState)
+	}
+	st, ok := m.dirtyChats[key]
+	if !ok {
+		st = dirtyChatState{
+			instanceName: inst,
+			chatJID:      chatJID,
+			firstAt:      now,
 		}
-		if (c.Label == "Unlabeled" && c.MessageCount >= 3) || (c.AutoLabeled && c.MessageCount > 0 && c.MessageCount%15 == 0) {
-			_, _ = m.LabelChatFromHistory(ctx, instanceName, chatJID)
+	}
+	st.pendingCount++
+	st.lastAt = now
+	m.dirtyChats[key] = st
+	m.dirtyMu.Unlock()
+
+	if m.analyzeWakeCh != nil {
+		select {
+		case m.analyzeWakeCh <- struct{}{}:
+		default:
 		}
-		break
 	}
 }
 
-// LabelChatFromHistory analyzes stored conversation messages for a chat/group using AI
-// and persists its label, priority, tags, and 1-sentence summary in wa_chat_labels.
-func (m *MonitorService) LabelChatFromHistory(ctx context.Context, instanceName, chatQuery string) (*ChatLabel, error) {
-	if m == nil || m.store == nil || m.assistant == nil || m.assistant.ai == nil || !m.assistant.ai.IsConfigured() {
-		return nil, fmt.Errorf("AI labeling not configured")
+// RunContextAnalyzer runs 24x7 in the background to incrementally analyze Main Account conversations,
+// update rolling context digests + labels in wa_chat_labels, and sync durable OKF facts to ai_notes.
+// When idle (no dirty chats), it sleeps purely in-memory with zero Neon Postgres queries.
+func (m *MonitorService) RunContextAnalyzer(ctx context.Context) {
+	if m == nil || m.store == nil {
+		return
 	}
-	msgs, chat, err := m.store.GetChatConversation(ctx, instanceName, chatQuery, 25)
+	if m.analyzeDebounce <= 0 {
+		m.analyzeDebounce = 90 * time.Second
+	}
+
+	// One-time startup catch-up after initial WhatsApp connections settle.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(15 * time.Second):
+	}
+	mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+	if mainInst == "" {
+		mainInst = "Bhuvi"
+	}
+	catchUpCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	if _, err := m.AnalyzeAllPending(catchUpCtx, mainInst, 10); err != nil {
+		fmt.Printf("[CONTEXT-ANALYZER] Startup catch-up warning: %v\n", err)
+	}
+	cancel()
+
+	for {
+		now := time.Now()
+		var ready []dirtyChatState
+		var nextWait time.Duration
+
+		m.dirtyMu.Lock()
+		for k, st := range m.dirtyChats {
+			due := st.firstAt.Add(m.analyzeDebounce)
+			if st.pendingCount >= 10 || !now.Before(due) {
+				ready = append(ready, st)
+				delete(m.dirtyChats, k)
+			} else {
+				rem := due.Sub(now)
+				if nextWait == 0 || rem < nextWait {
+					nextWait = rem
+				}
+			}
+		}
+		m.dirtyMu.Unlock()
+
+		if len(ready) > 0 {
+			for _, st := range ready {
+				if ctx.Err() != nil {
+					return
+				}
+				runCtx, runCancel := context.WithTimeout(ctx, 35*time.Second)
+				if _, err := m.AnalyzeChatContext(runCtx, st.instanceName, st.chatJID); err != nil {
+					fmt.Printf("[CONTEXT-ANALYZER] Failed analyzing %s/%s: %v\n", st.instanceName, st.chatJID, err)
+				}
+				runCancel()
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+			continue
+		}
+
+		if nextWait == 0 {
+			// Idle: zero Neon Postgres queries until next real-time message arrives.
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.analyzeWakeCh:
+			}
+			continue
+		}
+
+		timer := time.NewTimer(nextWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-m.analyzeWakeCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+// AnalyzeChatContext incrementally reads unanalyzed messages for a Main Account chat/group,
+// merges them into its rolling context_digest & label, and syncs durable knowledge into OKF ai_notes.
+func (m *MonitorService) AnalyzeChatContext(ctx context.Context, instanceName, chatQuery string) (*ChatLabel, error) {
+	if m == nil || m.store == nil || m.assistant == nil || m.assistant.ai == nil || !m.assistant.ai.IsConfigured() {
+		return nil, fmt.Errorf("AI context analyzer not configured")
+	}
+	chat, err := m.store.FindMatchingChat(ctx, instanceName, chatQuery)
 	if err != nil {
 		return nil, err
 	}
-	if chat == nil || len(msgs) == 0 {
+	if chat == nil {
 		return nil, fmt.Errorf("no conversation found for %q", chatQuery)
 	}
 
@@ -1277,6 +1557,18 @@ func (m *MonitorService) LabelChatFromHistory(ctx context.Context, instanceName,
 		m.labelMu.Unlock()
 	}()
 
+	msgs, err := m.store.ListInboxMessagesAfterID(ctx, chat.InstanceName, chat.ChatJID, chat.LastAnalyzedMsgID, 40)
+	if err != nil {
+		return nil, err
+	}
+	if len(msgs) == 0 {
+		if strings.TrimSpace(chat.ContextDigest) != "" {
+			return chat, nil
+		}
+		return nil, fmt.Errorf("no messages found for %q", chatQuery)
+	}
+	maxMsgID := msgs[len(msgs)-1].ID
+
 	var convo strings.Builder
 	for _, msg := range msgs {
 		who := msg.SenderName
@@ -1284,15 +1576,37 @@ func (m *MonitorService) LabelChatFromHistory(ctx context.Context, instanceName,
 			who = msg.SenderPhone
 		}
 		if msg.IsFromMe {
-			who = "Owner"
+			who = "Owner (Bhuvi)"
 		}
-		fmt.Fprintf(&convo, "- %s: %s\n", who, msg.Body)
+		tsLabel := ""
+		if !msg.Timestamp.IsZero() {
+			tsLabel = msg.Timestamp.UTC().Format("01-02 15:04")
+		}
+		fmt.Fprintf(&convo, "- [%s] %s: %s\n", tsLabel, who, msg.Body)
 	}
 
-	sysPrompt := `You classify WhatsApp chats and groups based on their past conversation.
+	existingDigest := strings.TrimSpace(chat.ContextDigest)
+	if existingDigest == "" {
+		existingDigest = "(none yet — initial analysis)"
+	}
+
+	sysPrompt := `You are a 24x7 executive conversation analyst building persistent contextual intelligence from a user's WhatsApp Main Account ("Bhuvi").
+Given the existing rolling context digest (if any) and newly captured chronological messages (including Owner replies), produce an updated classification, a concise rolling context digest, and up to 3 durable OKF memory facts worth remembering long-term.
 Respond with valid JSON ONLY:
-{"label":"Client|Partner|Team|Project|Personal|Finance|Lead|Support|Spam|General","priority":"HIGH|MEDIUM|LOW","tags":"comma, separated, keywords","summary":"1 concise sentence summarizing what this chat/group is about"}`
-	userPrompt := fmt.Sprintf("Chat Name: %s\nChat Type: %s\nMessages:\n%s", chat.ChatName, chat.ChatType, convo.String())
+{
+  "label": "Client|Partner|Team|Project|Personal|Finance|Lead|Support|Spam|General",
+  "priority": "HIGH|MEDIUM|LOW",
+  "tags": "comma, separated, keywords",
+  "summary": "1 concise sentence summarizing what this chat/group is about",
+  "context_digest": "3-5 compact bullet-style lines covering: relationship/role, active projects/deals, open commitments or pending questions, latest decision/status",
+  "memory_facts": [
+    {"note_type": "PROJECT|PERSON|DECISION|PREFERENCE|IDEA|FACT", "title": "Short Concept Title", "tags": "tag1, tag2", "content": "Concise self-contained durable fact mentioning the contact/group name"}
+  ]
+}
+Keep memory_facts empty [] if the messages are only small talk with no lasting facts, commitments, numbers, deadlines, or decisions.`
+
+	userPrompt := fmt.Sprintf("Chat Name: %s\nChat Type: %s\nCurrent Label: %s\nPrevious Context Digest:\n%s\n\nNew Chronological Messages:\n%s",
+		chat.ChatName, chat.ChatType, chat.Label, existingDigest, convo.String())
 
 	raw, err := m.assistant.ai.AnalyzeJSON(ctx, sysPrompt, userPrompt)
 	if err != nil {
@@ -1304,35 +1618,116 @@ Respond with valid JSON ONLY:
 		}
 	}
 	var parsed struct {
-		Label    string `json:"label"`
-		Priority string `json:"priority"`
-		Tags     string `json:"tags"`
-		Summary  string `json:"summary"`
+		Label         string `json:"label"`
+		Priority      string `json:"priority"`
+		Tags          string `json:"tags"`
+		Summary       string `json:"summary"`
+		ContextDigest string `json:"context_digest"`
+		MemoryFacts   []struct {
+			NoteType string `json:"note_type"`
+			Title    string `json:"title"`
+			Tags     string `json:"tags"`
+			Content  string `json:"content"`
+		} `json:"memory_facts"`
 	}
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return nil, fmt.Errorf("invalid label JSON: %w", err)
+		return nil, fmt.Errorf("invalid context analysis JSON: %w", err)
 	}
+
+	labelVal := strings.TrimSpace(parsed.Label)
+	if !chat.AutoLabeled && strings.TrimSpace(chat.Label) != "" && !strings.EqualFold(chat.Label, "Unlabeled") {
+		// Respect explicit manual user label while still updating rolling context_digest.
+		labelVal = chat.Label
+	}
+	digest := strings.TrimSpace(parsed.ContextDigest)
+	if digest == "" {
+		digest = strings.TrimSpace(parsed.Summary)
+	}
+
 	updated := ChatLabel{
-		InstanceName: chat.InstanceName,
-		ChatJID:      chat.ChatJID,
-		ChatName:     chat.ChatName,
-		ChatType:     chat.ChatType,
-		Label:        strings.TrimSpace(parsed.Label),
-		Priority:     normalizeChatPriority(parsed.Priority),
-		Tags:         normalizeTags(parsed.Tags),
-		Summary:      strings.TrimSpace(parsed.Summary),
-		AutoLabeled:  true,
+		InstanceName:      chat.InstanceName,
+		ChatJID:           chat.ChatJID,
+		ChatName:          chat.ChatName,
+		ChatType:          chat.ChatType,
+		Label:             labelVal,
+		Priority:          normalizeChatPriority(parsed.Priority),
+		Tags:              normalizeTags(parsed.Tags),
+		Summary:           strings.TrimSpace(parsed.Summary),
+		ContextDigest:     digest,
+		LastAnalyzedMsgID: maxMsgID,
+		AutoLabeled:       chat.AutoLabeled || strings.EqualFold(chat.Label, "Unlabeled") || strings.TrimSpace(chat.Label) == "",
 	}
 	if err := m.store.SetChatLabel(ctx, updated); err != nil {
 		return nil, err
 	}
+
+	// Sync extracted durable knowledge into WingMan's OKF ai_notes memory so future turns recall it.
+	if m.assistant.store != nil && len(m.assistant.cfg.AllowedPhones) > 0 {
+		ownerPhone := m.assistant.cfg.AllowedPhones[0]
+		chatTag := strings.ToLower(strings.TrimSpace(chat.ChatName))
+		for i, fact := range parsed.MemoryFacts {
+			if i >= 3 {
+				break
+			}
+			content := strings.TrimSpace(fact.Content)
+			title := strings.TrimSpace(fact.Title)
+			if content == "" || title == "" {
+				continue
+			}
+			tags := strings.TrimSpace(fact.Tags)
+			if chatTag != "" && !strings.Contains(strings.ToLower(tags), chatTag) {
+				if tags == "" {
+					tags = chatTag
+				} else {
+					tags = chatTag + ", " + tags
+				}
+			}
+			_, _, _ = m.assistant.store.UpsertMemoryNote(ctx, ownerPhone, fact.NoteType, title, tags, content)
+		}
+	}
+
 	return &updated, nil
 }
 
-// AutoLabelChats labels either one matched chat or up to maxChats unlabeled chats based on conversation history.
+// AnalyzeAllPending runs incremental conversation context analysis for all chats with unanalyzed messages.
+func (m *MonitorService) AnalyzeAllPending(ctx context.Context, instanceName string, maxChats int) ([]ChatLabel, error) {
+	if m == nil || m.store == nil {
+		return nil, fmt.Errorf("monitor store not initialized")
+	}
+	if maxChats <= 0 {
+		maxChats = 15
+	}
+	pending, err := m.store.ListChatsNeedingAnalysis(ctx, instanceName, maxChats)
+	if err != nil {
+		return nil, err
+	}
+	var results []ChatLabel
+	for _, c := range pending {
+		if ctx.Err() != nil {
+			break
+		}
+		if lbl, err := m.AnalyzeChatContext(ctx, c.InstanceName, c.ChatJID); err == nil && lbl != nil {
+			results = append(results, *lbl)
+		}
+	}
+	return results, nil
+}
+
+// LabelChatFromHistory analyzes stored conversation messages for a chat/group using AI
+// and persists its label, priority, tags, summary, context digest, and OKF memory facts.
+func (m *MonitorService) LabelChatFromHistory(ctx context.Context, instanceName, chatQuery string) (*ChatLabel, error) {
+	if lbl, err := m.AnalyzeChatContext(ctx, instanceName, chatQuery); err == nil {
+		return lbl, nil
+	} else if !strings.Contains(err.Error(), "no messages found") {
+		return nil, err
+	}
+	return nil, fmt.Errorf("no conversation found for %q", chatQuery)
+}
+
+// AutoLabelChats labels either one matched chat or up to maxChats unlabeled/unanalyzed chats based on conversation history.
 func (m *MonitorService) AutoLabelChats(ctx context.Context, instanceName, chatQuery string, maxChats int) ([]ChatLabel, error) {
 	if strings.TrimSpace(chatQuery) != "" {
-		lbl, err := m.LabelChatFromHistory(ctx, instanceName, chatQuery)
+		lbl, err := m.AnalyzeChatContext(ctx, instanceName, chatQuery)
 		if err != nil {
 			return nil, err
 		}
@@ -1347,10 +1742,10 @@ func (m *MonitorService) AutoLabelChats(ctx context.Context, instanceName, chatQ
 	}
 	var results []ChatLabel
 	for _, c := range all {
-		if c.Label != "Unlabeled" && strings.TrimSpace(c.Summary) != "" {
+		if c.Label != "Unlabeled" && strings.TrimSpace(c.Summary) != "" && strings.TrimSpace(c.ContextDigest) != "" {
 			continue
 		}
-		lbl, err := m.LabelChatFromHistory(ctx, c.InstanceName, c.ChatJID)
+		lbl, err := m.AnalyzeChatContext(ctx, c.InstanceName, c.ChatJID)
 		if err == nil && lbl != nil {
 			results = append(results, *lbl)
 		}

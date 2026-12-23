@@ -1521,3 +1521,119 @@ func TestMainAccountConversationsLabelsAndMandatorySendApproval(t *testing.T) {
 		t.Fatalf("expected send_wingman_alert to block third-party send without approval, got isErr=%v res=%q", isErr, alertRes)
 	}
 }
+
+func TestContinuous24x7ContextAnalyzerAndIsFromMeCapture(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "continuous_context_24x7.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	aStore, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+	mStore, err := NewMonitorStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewMonitorStore failed: %v", err)
+	}
+
+	aiCalls := 0
+	ctxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aiCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"label\":\"Client\",\"priority\":\"HIGH\",\"tags\":\"acme, contract, renewal\",\"summary\":\"Acme renewal & Q1 rollout discussion\",\"context_digest\":\"Acme confirmed $5k Q1 renewal; Owner promised final PDF by Friday.\",\"memory_facts\":[{\"note_type\":\"PROJECT\",\"title\":\"Acme Q1 Renewal\",\"tags\":\"acme, contract\",\"content\":\"Acme confirmed $5,000 Q1 renewal; Owner (Bhuvi) is sending the final PDF by Friday.\"}]}"}]}}]}`))
+	}))
+	defer ctxSrv.Close()
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	svc := NewAssistantService(im, aStore, AssistantConfig{
+		AllowedPhones: []string{"919360406137"},
+		AIProvider:    "gemini",
+		GeminiAPIKeys: []string{"test-key"},
+		GeminiModel:   "gemini-3.5-flash-lite",
+		Location:      loc,
+	})
+	svc.ai.geminiBaseURL = ctxSrv.URL
+
+	im.mu.Lock()
+	im.instances["Bhuvi"] = &WhatsAppManager{
+		instanceName: "Bhuvi",
+		connectedJID: "919360406137:1@s.whatsapp.net",
+		readOnly:     true,
+		im:           im,
+	}
+	im.instances["WingMan"] = &WhatsAppManager{
+		instanceName: "WingMan",
+		connectedJID: "917806906137:2@s.whatsapp.net",
+		readOnly:     false,
+		im:           im,
+	}
+	im.mu.Unlock()
+
+	mon := NewMonitorService(mStore, NewInboxHub(), im, svc)
+	im.monitor = mon
+	svc.SetMonitor(mon)
+
+	// 1. Bhuvi's own IsFromMe replies to external contacts must NOT be blocked by isOwnInstanceOrEcho,
+	//    while WingMan's messages and direct WingMan chat JIDs remain ignored to prevent loops.
+	if mon.isOwnInstanceOrEcho("919360406137", "Sure, I will send the Acme PDF by Friday.") {
+		t.Fatalf("expected read-only Main Account Bhuvi replies (IsFromMe) to be captured, not ignored")
+	}
+	if !mon.isOwnInstanceOrEcho("917806906137", "Any WingMan bot reply") {
+		t.Fatalf("expected WingMan bot instance messages to remain ignored")
+	}
+	if !mon.isBotChatJID("917806906137@s.whatsapp.net") || mon.isBotChatJID("919555000111@s.whatsapp.net") {
+		t.Fatalf("expected isBotChatJID to match only WingMan JID")
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	_, _, _ = mStore.SaveInboxMessage(ctx, InboxMessage{
+		InstanceName: "Bhuvi", MessageID: "c1", ChatJID: "919555000111@s.whatsapp.net", ChatName: "Acme CEO",
+		SenderPhone: "919555000111", SenderName: "Arjun", IsFromMe: false, MessageType: "text",
+		Body: "Let's lock the $5k Q1 renewal today.", Timestamp: now.Add(-4 * time.Minute),
+	})
+	id2, _, _ := mStore.SaveInboxMessage(ctx, InboxMessage{
+		InstanceName: "Bhuvi", MessageID: "c2", ChatJID: "919555000111@s.whatsapp.net", ChatName: "Acme CEO",
+		SenderPhone: "919360406137", SenderName: "Bhuvi", IsFromMe: true, MessageType: "text",
+		Body: "Agreed — sending the final PDF by Friday.", Timestamp: now.Add(-2 * time.Minute),
+	})
+
+	// 2. Startup / continuous pending analysis processes backlog once and records last_analyzed_msg_id
+	analyzed, err := mon.AnalyzeAllPending(ctx, "Bhuvi", 10)
+	if err != nil || len(analyzed) != 1 {
+		t.Fatalf("expected 1 analyzed chat, got %d err=%v", len(analyzed), err)
+	}
+	if analyzed[0].LastAnalyzedMsgID != id2 || !strings.Contains(analyzed[0].ContextDigest, "$5k Q1 renewal") {
+		t.Fatalf("unexpected analyzed label/digest: %#v", analyzed[0])
+	}
+
+	// Verify durable fact synced to OKF ai_notes memory
+	notes, err := aStore.ListMemoryIndex(ctx, "919360406137", 10)
+	if err != nil || len(notes) != 1 || notes[0].Title != "Acme Q1 Renewal" {
+		t.Fatalf("expected OKF memory note synced from conversation analysis, got %#v err=%v", notes, err)
+	}
+
+	// 3. Re-running AnalyzeAllPending when no new messages exist skips redundant LLM calls
+	analyzedAgain, err := mon.AnalyzeAllPending(ctx, "Bhuvi", 10)
+	if err != nil || len(analyzedAgain) != 0 || aiCalls != 1 {
+		t.Fatalf("expected 0 pending chats and 1 total AI call, got pending=%d aiCalls=%d err=%v", len(analyzedAgain), aiCalls, err)
+	}
+
+	// 4. Verify <main_account_chats> prompt and MCP get_all_conversation_context expose ContextDigest
+	chatsDir, _ := mStore.ListChatLabels(ctx, "Bhuvi", "", 20)
+	prompt := buildAssistantUserPrompt(AIContextPayload{ChatDirectory: chatsDir}, loc)
+	if !strings.Contains(prompt, "Context: Acme confirmed $5k Q1 renewal") {
+		t.Fatalf("expected <main_account_chats> prompt to include ContextDigest:\n%s", prompt)
+	}
+	mcpSvc := &MCPService{monitorStore: mStore, assistantStore: aStore, im: im, assistant: svc, defaultInst: "Bhuvi"}
+	mcpRes, isErr := mcpSvc.executeTool(ctx, "get_all_conversation_context", map[string]interface{}{"chat": "Acme"}, true)
+	if isErr || !strings.Contains(mcpRes, "Acme confirmed $5k Q1 renewal") {
+		t.Fatalf("expected MCP get_all_conversation_context to return digest, got isErr=%v res=%q", isErr, mcpRes)
+	}
+}

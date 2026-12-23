@@ -863,6 +863,7 @@ Scheduling & Task Capabilities:
   * You can add/remove alert rules with "add_alert_rule" ("item_type": "KEYWORD|SENDER|GROUP|ALL_DM", "title_match": "pattern", "status": "ALERT|ALERT_AND_REMIND", "minutes": 15) and "delete_alert_rule" ("id").
   * You can label or categorize any Main Account chat/group with "set_chat_label" ("title_match": "chat name, phone, or JID", "item_type": "Client|Partner|Team|Project|Personal|Finance|Lead|Support", "priority": "HIGH|MEDIUM|LOW", "tags": "comma, tags", "content": "1-sentence summary").
   * You can automatically classify & label Main Account chats/groups from their previous conversation history using "auto_label_chats" ("title_match": "optional specific chat name, or leave empty for all unlabeled chats").
+  * You can trigger deep 24x7 context analysis across Main Account chats/groups (updating context digests and syncing durable facts into memory) using "analyze_all_conversations" ("title_match": "optional specific chat name, or leave empty for all chats with new messages").
 - Outbound Messaging via WingMan (MANDATORY USER APPROVAL):
   * You can draft/propose sending a WhatsApp message to ANY contact, phone number, or group FROM the WingMan account (NEVER from Bhuvi) using "propose_outbound_message" ("phone": "target phone or JID, optional if title_match resolves a contact/group from <main_account_chats>", "title_match": "optional contact or group name", "title": "Recipient Display Name", "content": "exact message text to send", "reason": "short purpose").
   * NEVER claim a third-party message was already sent when emitting "propose_outbound_message" — always state clearly that it is queued for approval and instruct the user to reply *approve* (or *approve #<id>*) to send, or *reject* to cancel.
@@ -891,6 +892,7 @@ You MUST respond with valid JSON matching this schema:
     // Main Account Chat Labeling & Outbound Message Proposal (Requires User Approval):
     // {"type": "set_chat_label", "title_match": "chat name/phone/JID", "item_type": "Client|Partner|Team|Project|Personal|Finance|Lead|Support", "priority": "HIGH|MEDIUM|LOW", "tags": "tag1, tag2", "content": "1-sentence summary"}
     // {"type": "auto_label_chats", "title_match": "optional chat name or empty for all unlabeled"}
+    // {"type": "analyze_all_conversations", "title_match": "optional chat name or empty for all unanalyzed chats"}
     // {"type": "propose_outbound_message", "phone": "optional phone or JID", "title_match": "contact or group name", "title": "Recipient Name", "content": "exact message to send via WingMan", "reason": "purpose"}
     // Mute:
     // {"type": "mute_item", "target": "reminder|task", "id": 12, "title_match": "optional", "mute_from": "YYYY-MM-DD HH:MM", "mute_to": "YYYY-MM-DD HH:MM", "minutes": 0}
@@ -1073,6 +1075,13 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 			}
 			fmt.Fprintf(&b, "  - [%s | %s | %s | %d msgs] %s (jid=%s)%s\n",
 				ch.ChatType, lbl, ch.Priority, ch.MessageCount, name, ch.ChatJID, sum)
+			if digest := strings.TrimSpace(ch.ContextDigest); digest != "" {
+				flat := strings.Join(strings.Fields(strings.ReplaceAll(digest, "\n", " | ")), " ")
+				if len(flat) > 450 {
+					flat = flat[:450] + "…"
+				}
+				fmt.Fprintf(&b, "    Context: %s\n", flat)
+			}
 		}
 		b.WriteString("</main_account_chats>\n\n")
 	}

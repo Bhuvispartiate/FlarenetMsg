@@ -1216,6 +1216,29 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 				}
 			}
 
+		case "analyze_all_conversations":
+			if a.monitor != nil {
+				mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+				if mainInst == "" {
+					mainInst = "Bhuvi"
+				}
+				if strings.TrimSpace(act.TitleMatch) != "" {
+					if lbl, err := a.monitor.AnalyzeChatContext(ctx, mainInst, act.TitleMatch); err == nil && lbl != nil {
+						name := lbl.ChatName
+						if name == "" {
+							name = lbl.ChatJID
+						}
+						receipts = append(receipts, fmt.Sprintf("🧠 _Analyzed *%s* (*%s* | %s)_", name, lbl.Label, lbl.Priority))
+					}
+				} else if analyzed, err := a.monitor.AnalyzeAllPending(ctx, mainInst, 10); err == nil {
+					if len(analyzed) > 0 {
+						receipts = append(receipts, fmt.Sprintf("🧠 _Updated rolling context & memory for %d Main Account conversation(s)_", len(analyzed)))
+					} else {
+						receipts = append(receipts, "🧠 _All Main Account conversations are already up to date_")
+					}
+				}
+			}
+
 		case "propose_outbound_message":
 			if a.monitor != nil && a.monitor.store != nil && strings.TrimSpace(act.Content) != "" {
 				mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))

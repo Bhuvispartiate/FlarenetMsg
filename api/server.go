@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -835,6 +836,7 @@ func main() {
 	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
 	defer cancelScheduler()
 	go assistant.RunScheduler(schedulerCtx)
+	go monitor.RunContextAnalyzer(schedulerCtx)
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.Default()
@@ -1222,6 +1224,75 @@ func main() {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"success": true, "data": labeled})
+	})
+
+	inboxAPI.GET("/context", func(c *gin.Context) {
+		inst := strings.TrimSpace(c.Query("instance"))
+		if roInst := c.GetString("auth_readonly_instance"); roInst != "" {
+			inst = roInst
+		} else if inst == "" {
+			inst = strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+			if inst == "" {
+				inst = "Bhuvi"
+			}
+		}
+		limit, _ := strconv.Atoi(c.Query("limit"))
+		if chatQuery := strings.TrimSpace(c.Query("chat")); chatQuery != "" {
+			chat, err := monitorStore.FindMatchingChat(c.Request.Context(), inst, chatQuery)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+				return
+			}
+			if chat == nil {
+				c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "matching chat not found"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"success": true, "data": chat})
+			return
+		}
+		list, err := monitorStore.ListChatLabels(c.Request.Context(), inst, c.Query("label"), limit)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if list == nil {
+			list = make([]ChatLabel, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": list})
+	})
+
+	inboxAPI.POST("/context/analyze", func(c *gin.Context) {
+		var req struct {
+			InstanceName string `json:"instance_name"`
+			Chat         string `json:"chat"`
+			Limit        int    `json:"limit"`
+		}
+		_ = c.ShouldBindJSON(&req)
+		inst := strings.TrimSpace(req.InstanceName)
+		if inst == "" {
+			inst = strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
+			if inst == "" {
+				inst = "Bhuvi"
+			}
+		}
+		if strings.TrimSpace(req.Chat) != "" {
+			lbl, err := monitor.AnalyzeChatContext(c.Request.Context(), inst, req.Chat)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"success": true, "data": []ChatLabel{*lbl}})
+			return
+		}
+		analyzed, err := monitor.AnalyzeAllPending(c.Request.Context(), inst, req.Limit)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if analyzed == nil {
+			analyzed = make([]ChatLabel, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": analyzed})
 	})
 
 	inboxAPI.GET("/pending-sends", func(c *gin.Context) {

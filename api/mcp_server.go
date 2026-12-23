@@ -341,10 +341,35 @@ func (s *MCPService) toolDefinitions(readOnlyCaller bool) []map[string]interface
 				},
 			},
 		},
+		{
+			"name":        "get_all_conversation_context",
+			"description": "Retrieve the 24x7 analyzed rolling context digests, labels, priorities, and summaries across Main Account chats and groups.",
+			"inputSchema": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"chat":     map[string]interface{}{"type": "string", "description": "Optional specific contact name, group name, phone, or JID"},
+					"label":    map[string]interface{}{"type": "string", "description": "Optional label filter"},
+					"instance": map[string]interface{}{"type": "string"},
+					"limit":    map[string]interface{}{"type": "integer"},
+				},
+			},
+		},
 	}
 
 	if !readOnlyCaller {
 		tools = append(tools,
+			map[string]interface{}{
+				"name":        "analyze_all_conversations",
+				"description": "Analyze Main Account conversations with new messages to update rolling context digests, auto-labels, and OKF memory notes.",
+				"inputSchema": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"chat":     map[string]interface{}{"type": "string", "description": "Optional specific chat name/JID (omit to analyze all pending chats)"},
+						"instance": map[string]interface{}{"type": "string"},
+						"limit":    map[string]interface{}{"type": "integer"},
+					},
+				},
+			},
 			map[string]interface{}{
 				"name":        "set_chat_label",
 				"description": "Manually label or categorize a Main Account chat or group.",
@@ -702,6 +727,43 @@ func (s *MCPService) executeTool(ctx context.Context, name string, args map[stri
 			return err.Error(), true
 		}
 		return toJSONText(labeled), false
+
+	case "get_all_conversation_context":
+		if chatQuery := argString(args, "chat"); chatQuery != "" {
+			chat, err := s.monitorStore.FindMatchingChat(ctx, inst, chatQuery)
+			if err != nil {
+				return err.Error(), true
+			}
+			if chat == nil {
+				return "matching chat not found", true
+			}
+			return toJSONText(chat), false
+		}
+		labels, err := s.monitorStore.ListChatLabels(ctx, inst, argString(args, "label"), int(argInt64(args, "limit")))
+		if err != nil {
+			return err.Error(), true
+		}
+		return toJSONText(labels), false
+
+	case "analyze_all_conversations":
+		if readOnlyCaller {
+			return "forbidden: read-only API key cannot trigger context analysis", true
+		}
+		if s.im == nil || s.im.monitor == nil {
+			return "analyze_all_conversations requires live monitor service (use HTTP /mcp endpoint)", true
+		}
+		if chatQuery := argString(args, "chat"); chatQuery != "" {
+			lbl, err := s.im.monitor.AnalyzeChatContext(ctx, inst, chatQuery)
+			if err != nil {
+				return err.Error(), true
+			}
+			return toJSONText(lbl), false
+		}
+		analyzed, err := s.im.monitor.AnalyzeAllPending(ctx, inst, int(argInt64(args, "limit")))
+		if err != nil {
+			return err.Error(), true
+		}
+		return toJSONText(analyzed), false
 
 	case "propose_wingman_message":
 		if readOnlyCaller {
