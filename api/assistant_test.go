@@ -1215,3 +1215,18 @@ func TestReadOnlyMainAccountAndMCPServer(t *testing.T) {
 		t.Fatalf("expected create_wingman_reminder success, got code=%d body=%s", wRemAdmin.Code, wRemAdmin.Body.String())
 	}
 }
+
+func TestResolveDatabaseConfigPostgresPooler(t *testing.T) {
+	drv, dsn, isSQLite := resolveDatabaseConfig("postgresql://user:pass@ep-aged-thunder-pooler.c-5.aws.neon.tech/neondb?sslmode=require")
+	if drv != "pgx" || isSQLite {
+		t.Fatalf("expected pgx non-sqlite, got drv=%q isSQLite=%v", drv, isSQLite)
+	}
+	if !strings.Contains(dsn, "default_query_exec_mode=simple_protocol") {
+		t.Fatalf("expected simple_protocol in pooled DSN, got %q", dsn)
+	}
+
+	drv2, dsn2, isSQLite2 := resolveDatabaseConfig("sqlite://./flarenet.db")
+	if drv2 != "sqlite" || !isSQLite2 || !strings.Contains(dsn2, "journal_mode(WAL)") {
+		t.Fatalf("unexpected sqlite config: drv=%q isSQLite=%v dsn=%q", drv2, isSQLite2, dsn2)
+	}
+}

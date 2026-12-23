@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/joho/godotenv"
-	_ "github.com/lib/pq"
 	_ "modernc.org/sqlite"
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
@@ -82,7 +82,16 @@ func resolveDatabaseConfig(dbURL string) (driver string, dsn string, isSQLite bo
 	trimmed := strings.TrimSpace(dbURL)
 	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
-		return "postgres", trimmed, false
+		// Use pgx simple_protocol so Neon/PgBouncer transaction pooling never fails
+		// with "unnamed prepared statement does not exist" or bind-parameter mismatches.
+		if !strings.Contains(lower, "default_query_exec_mode=") {
+			sep := "?"
+			if strings.Contains(trimmed, "?") {
+				sep = "&"
+			}
+			trimmed += sep + "default_query_exec_mode=simple_protocol"
+		}
+		return "pgx", trimmed, false
 	}
 
 	path := trimmed
@@ -151,8 +160,12 @@ func NewInstanceManager(dbURL string) (*InstanceManager, error) {
 		return nil, fmt.Errorf("failed to create logs table: %w", err)
 	}
 
+	dialect := "sqlite"
+	if !isSQLite {
+		dialect = "postgres"
+	}
 	dbLog := waLog.Stdout("WhatsApp-Store", "WARN", true)
-	container := sqlstore.NewWithDB(db, driver, dbLog)
+	container := sqlstore.NewWithDB(db, dialect, dbLog)
 	if err := container.Upgrade(context.Background()); err != nil {
 		return nil, fmt.Errorf("failed to create whatsmeow store: %w", err)
 	}
