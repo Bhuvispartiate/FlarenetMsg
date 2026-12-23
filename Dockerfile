@@ -10,7 +10,7 @@ COPY . .
 
 # Build the binary
 WORKDIR /app/api
-RUN go build -o server server.go
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o server .
 
 # Start fresh runtime container
 FROM alpine:latest
@@ -18,10 +18,11 @@ RUN apk --no-cache add ca-certificates tzdata
 
 WORKDIR /app
 
-# Copy the frontend files to the root
+# Copy the frontend files and skill playbook to the root
 COPY --from=builder /app/index.html .
 COPY --from=builder /app/style.css .
 COPY --from=builder /app/app.js .
+COPY --from=builder /app/WINGMAN_SKILL.md .
 
 # Copy the built binary and env file (if present)
 COPY --from=builder /app/api/server ./api/server

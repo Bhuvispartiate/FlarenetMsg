@@ -1,0 +1,825 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestNormalizePhoneAndAllowlist(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"+91 93604 06137", "919360406137"},
+		{"09360406137", "919360406137"},
+		{"9360406137", "919360406137"},
+		{"919360406137@s.whatsapp.net", "919360406137"},
+	}
+	for _, tc := range cases {
+		if got := normalizePhone(tc.in); got != tc.want {
+			t.Fatalf("normalizePhone(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	list, set := parseAllowedPhones("+91 93604 06137, 9360406137")
+	if len(list) != 1 || list[0] != "919360406137" {
+		t.Fatalf("unexpected deduped list: %#v", list)
+	}
+	if _, ok := set["919360406137"]; !ok {
+		t.Fatalf("expected 919360406137 in allowlist set")
+	}
+}
+
+func TestClassifyMessage(t *testing.T) {
+	kind, txt := classifyMessage(&waProto.Message{Conversation: proto.String("  Remind me at 6pm  ")})
+	if kind != kindText || txt != "Remind me at 6pm" {
+		t.Fatalf("unexpected conversation result: kind=%v txt=%q", kind, txt)
+	}
+
+	kind, txt = classifyMessage(&waProto.Message{
+		ExtendedTextMessage: &waProto.ExtendedTextMessage{Text: proto.String("Hello")},
+	})
+	if kind != kindText || txt != "Hello" {
+		t.Fatalf("unexpected extended text result: kind=%v txt=%q", kind, txt)
+	}
+
+	kind, _ = classifyMessage(&waProto.Message{ReactionMessage: &waProto.ReactionMessage{}})
+	if kind != kindIgnore {
+		t.Fatalf("expected reaction to be ignored, got %v", kind)
+	}
+
+	kind, _ = classifyMessage(&waProto.Message{StickerMessage: &waProto.StickerMessage{}})
+	if kind != kindIgnore {
+		t.Fatalf("expected sticker to be ignored, got %v", kind)
+	}
+
+	kind, _ = classifyMessage(&waProto.Message{AudioMessage: &waProto.AudioMessage{}})
+	if kind != kindUnsupportedMedia {
+		t.Fatalf("expected audio to be unsupported media, got %v", kind)
+	}
+
+	kind, _ = classifyMessage(&waProto.Message{ImageMessage: &waProto.ImageMessage{}})
+	if kind != kindUnsupportedMedia {
+		t.Fatalf("expected image to be unsupported media, got %v", kind)
+	}
+}
+
+func TestIsExactAckText(t *testing.T) {
+	for _, s := range []string{"done", "OK", "okay!", "Okayy", "okkk", "doneee", "Finished", "  Got it. ", "ack"} {
+		if !isExactAckText(s) {
+			t.Fatalf("expected %q to be treated as exact ack", s)
+		}
+	}
+	for _, s := range []string{"done later", "ok remind me at 5pm", "not done"} {
+		if isExactAckText(s) {
+			t.Fatalf("did not expect %q to be treated as exact ack", s)
+		}
+	}
+}
+
+func TestParseAIActionResponse(t *testing.T) {
+	raw := "```json\n{\"reply\": \"Reminder set for 6:00 PM.\", \"actions\": [{\"type\": \"create_reminder\", \"title\": \"Call client\", \"remind_at\": \"2026-12-17T18:00:00+05:30\"}]}\n```"
+	res, err := parseAIActionResponse(raw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Reply != "Reminder set for 6:00 PM." || len(res.Actions) != 1 || res.Actions[0].Type != "create_reminder" {
+		t.Fatalf("unexpected parsed struct: %#v", res)
+	}
+}
+
+func TestRetryWithBackoff(t *testing.T) {
+	attempts := 0
+	val, err := retryWithBackoff(context.Background(), []time.Duration{1 * time.Millisecond, 1 * time.Millisecond}, func() (string, error) {
+		attempts++
+		if attempts < 3 {
+			return "", &retriableAIError{err: errors.New("rate limited")}
+		}
+		return "ok", nil
+	})
+	if err != nil || val != "ok" || attempts != 3 {
+		t.Fatalf("unexpected retry outcome: val=%q err=%v attempts=%d", val, err, attempts)
+	}
+}
+
+func TestFormatDailyBriefing(t *testing.T) {
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	now := time.Date(2026, 12, 18, 8, 0, 0, 0, loc)
+
+	emptyMsg := formatDailyBriefing(now, nil, nil, nil, loc)
+	if !strings.Contains(emptyMsg, "All clear today") {
+		t.Fatalf("expected all-clear message, got: %s", emptyMsg)
+	}
+
+	popMsg := formatDailyBriefing(
+		now,
+		[]Reminder{{ID: 1, Title: "Standup", RemindAt: time.Date(2026, 12, 18, 10, 30, 0, 0, loc)}},
+		[]Task{{ID: 2, Title: "Send proposal", DueDate: "2026-12-18"}},
+		[]Note{{ID: 3, Content: "API key rotation next week"}},
+		loc,
+	)
+	for _, want := range []string{"10:30 AM — Standup", "Send proposal", "API key rotation next week"} {
+		if !strings.Contains(popMsg, want) {
+			t.Fatalf("missing %q in briefing:\n%s", want, popMsg)
+		}
+	}
+}
+
+func TestOllamaClientCallAndProviderOrder(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		var req map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		if req["model"] != "llama3:latest" || req["format"] != "json" {
+			t.Fatalf("unexpected ollama request payload: %#v", req)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"message":{"content":"{\"reply\":\"*Noted!* Reminder set.\",\"actions\":[{\"type\":\"add_note\",\"content\":\"Test note\"}]}"}}`))
+	}))
+	defer srv.Close()
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	client := NewAIClient("ollama", srv.URL, "llama3:latest", []string{"gem-key"}, "", "", "", loc)
+	order := client.providerOrder()
+	if len(order) != 2 || order[0] != "ollama" || order[1] != "gemini" {
+		t.Fatalf("unexpected provider order: %#v", order)
+	}
+
+	resp, err := client.Analyze(context.Background(), AIContextPayload{
+		NowLocal:    "2026-12-17 22:30:00 +05:30 (Thursday)",
+		Timezone:    "Asia/Kolkata",
+		UserMessage: "Save a note: Test note",
+	})
+	if err != nil {
+		t.Fatalf("Analyze failed: %v", err)
+	}
+	if resp.Reply != "*Noted!* Reminder set." || len(resp.Actions) != 1 || resp.Actions[0].Type != "add_note" {
+		t.Fatalf("unexpected Analyze response: %#v", resp)
+	}
+}
+
+func TestSQLiteInstanceManagerAndAssistantStore(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_flarenet.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager(sqlite) failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	store, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore(sqlite) failed: %v", err)
+	}
+
+	ctx := context.Background()
+	phone := "919360406137"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Chat memory
+	if err := store.AppendChatTurn(ctx, phone, "Hi", "Hello! How can I help?"); err != nil {
+		t.Fatalf("AppendChatTurn failed: %v", err)
+	}
+	hist, err := store.GetRecentHistory(ctx, phone, 10)
+	if err != nil || len(hist) != 2 {
+		t.Fatalf("GetRecentHistory failed: len=%d err=%v", len(hist), err)
+	}
+
+	// Urgent reminder (MaxRepeats=3): create -> due -> advance -> ack
+	remID, _, err := store.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:      phone,
+		Title:      "Join meeting",
+		ItemType:   "MEETING",
+		RemindAt:   now.Add(-1 * time.Minute),
+		MaxRepeats: 3,
+	})
+	if err != nil || remID <= 0 {
+		t.Fatalf("CreateSchedule failed: id=%d err=%v", remID, err)
+	}
+	if !store.HasDueReminderCached(now) {
+		t.Fatalf("expected HasDueReminderCached=true")
+	}
+	due, err := store.GetDueReminders(ctx, now)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("GetDueReminders failed: len=%d err=%v", len(due), err)
+	}
+	if err := store.AdvanceReminderAfterSend(ctx, due[0], now, 5*time.Minute, time.UTC); err != nil {
+		t.Fatalf("AdvanceReminderAfterSend failed: %v", err)
+	}
+	acked, err := store.AcknowledgeNotifyingReminders(ctx, phone, time.UTC)
+	if err != nil || len(acked) != 1 {
+		t.Fatalf("AcknowledgeNotifyingReminders failed: len=%d err=%v", len(acked), err)
+	}
+	if store.HasDueReminderCached(now.Add(10 * time.Minute)) {
+		t.Fatalf("expected no cached due reminders after ack")
+	}
+
+	// Tasks & Notes & Briefing Meta
+	taskID, err := store.AddTask(ctx, phone, "Review contract", "2026-12-18")
+	if err != nil || taskID <= 0 {
+		t.Fatalf("AddTask failed: %v", err)
+	}
+	if err := store.CompleteTask(ctx, phone, 0, "contract"); err != nil {
+		t.Fatalf("CompleteTask failed: %v", err)
+	}
+	openTasks, err := store.ListOpenTasks(ctx, phone)
+	if err != nil || len(openTasks) != 0 {
+		t.Fatalf("expected 0 open tasks, got %d (err=%v)", len(openTasks), err)
+	}
+
+	if _, err := store.AddNote(ctx, phone, "Remember gate code 4421"); err != nil {
+		t.Fatalf("AddNote failed: %v", err)
+	}
+	notes, err := store.ListRecentNotes(ctx, phone, 5)
+	if err != nil || len(notes) != 1 {
+		t.Fatalf("ListRecentNotes failed: %v", err)
+	}
+
+	if err := store.SetLastBriefingDate(ctx, "2026-12-18"); err != nil {
+		t.Fatalf("SetLastBriefingDate failed: %v", err)
+	}
+	if store.LastBriefingDate() != "2026-12-18" {
+		t.Fatalf("unexpected LastBriefingDate: %q", store.LastBriefingDate())
+	}
+
+	// Verify LoadInstances does not deadlock with SQLite single-connection pool
+	if _, err := im.db.Exec(`INSERT INTO wa_instances (name, jid, api_key) VALUES ('WingMan', '917806906137:2@s.whatsapp.net', 'WingMan-AI')`); err != nil {
+		t.Fatalf("insert wa_instances failed: %v", err)
+	}
+	if err := im.LoadInstances(); err != nil {
+		t.Fatalf("LoadInstances failed: %v", err)
+	}
+
+	// Verify UpdateReminder and UpdateTask
+	rem2ID, err := store.CreateReminder(ctx, phone, "Meeting with Priyal", now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("CreateReminder 2 failed: %v", err)
+	}
+	newAt := now.Add(1 * time.Hour)
+	if err := store.UpdateReminder(ctx, phone, rem2ID, "Meeting with Priyal (1:00 PM)", &newAt); err != nil {
+		t.Fatalf("UpdateReminder failed: %v", err)
+	}
+	active, err := store.ListActiveReminders(ctx, phone)
+	if err != nil || len(active) != 1 || active[0].Title != "Meeting with Priyal (1:00 PM)" {
+		t.Fatalf("unexpected active reminders after update: %#v (err=%v)", active, err)
+	}
+
+	t2ID, err := store.AddTask(ctx, phone, "Draft deck", "2026-12-18")
+	if err != nil {
+		t.Fatalf("AddTask 2 failed: %v", err)
+	}
+	if err := store.UpdateTask(ctx, phone, t2ID, "Finalize deck", "2026-12-19"); err != nil {
+		t.Fatalf("UpdateTask failed: %v", err)
+	}
+	tasksAfter, err := store.ListOpenTasks(ctx, phone)
+	if err != nil || len(tasksAfter) != 1 || tasksAfter[0].Title != "Finalize deck" || tasksAfter[0].DueDate != "2026-12-19" {
+		t.Fatalf("unexpected tasks after update: %#v (err=%v)", tasksAfter, err)
+	}
+}
+
+func TestPromptFormatAvoidsLeakSyntax(t *testing.T) {
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	prompt := buildAssistantUserPrompt(AIContextPayload{
+		NowLocal:    "2026-12-17 22:50:00 +05:30 (Thursday)",
+		Timezone:    "Asia/Kolkata",
+		UserMessage: "Thank you",
+		Reminders: []Reminder{
+			{ID: 1, Title: "Meeting with Priyal (1:00 PM)", RemindAt: time.Date(2026, 12, 18, 12, 30, 0, 0, loc), Status: "PENDING", RepeatCount: 0},
+		},
+	}, loc)
+
+	if strings.Contains(prompt, "repeats=0") || strings.Contains(prompt, "| at ") {
+		t.Fatalf("prompt should not contain raw debug pipe/repeats syntax:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "<current_database_state>") {
+		t.Fatalf("expected current_database_state wrapper in prompt:\n%s", prompt)
+	}
+}
+
+func TestConsistencyRetryAndReminderResolvers(t *testing.T) {
+	if !needsActionConsistencyRetry("Add 2 tasks", &AIActionResponse{Reply: "I've added two client projects.", Actions: nil}) {
+		t.Fatalf("expected consistency retry when reply claims action with empty actions[]")
+	}
+	if needsActionConsistencyRetry("List my timetable", &AIActionResponse{Reply: "Here is your timetable.", Actions: nil}) {
+		t.Fatalf("did not expect retry for list query")
+	}
+	if needsActionConsistencyRetry("Add task", &AIActionResponse{Reply: "Added.", Actions: []AIAction{{Type: "add_task", Title: "Test"}}}) {
+		t.Fatalf("did not expect retry when actions[] is non-empty")
+	}
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	nowLocal := time.Date(2026, 12, 19, 10, 30, 0, 0, loc)
+
+	tDelay, err := resolveActionReminderTime(AIAction{DelayMinutes: 20}, nowLocal, loc)
+	if err != nil || !tDelay.Equal(nowLocal.Add(20*time.Minute)) {
+		t.Fatalf("unexpected delay_minutes resolution: %v (err=%v)", tDelay, err)
+	}
+
+	tLocal, err := resolveActionReminderTime(AIAction{LocalTime: "2026-12-19 14:15"}, nowLocal, loc)
+	if err != nil || tLocal.Hour() != 14 || tLocal.Minute() != 15 {
+		t.Fatalf("unexpected local_time resolution: %v (err=%v)", tLocal, err)
+	}
+
+	active := []Reminder{
+		{ID: 7, Title: "Meeting with Priyal (1:00 PM)"},
+		{ID: 8, Title: "Phase-1 Delivery"},
+		{ID: 9, Title: "Meeting with Priyal duplicate"},
+	}
+	if ids := resolveTargetReminderIDs(AIAction{ID: 0, TitleMatch: "priyal"}, active); len(ids) != 2 || ids[0] != 7 || ids[1] != 9 {
+		t.Fatalf("expected [7, 9] via multi-match title_match, got %#v", ids)
+	}
+	if id := resolveTargetReminderID(AIAction{ID: 0}, active[1:2]); id != 8 {
+		t.Fatalf("expected id 8 via single-item fallback, got %d", id)
+	}
+}
+
+func TestScheduleOrListQueryAndFormatter(t *testing.T) {
+	for _, q := range []string{"List my Schedule for Today", "What's my timetable?", "Show my tasks", "list my reminders"} {
+		if !isScheduleOrListQuery(q) {
+			t.Fatalf("expected %q to match schedule/list query", q)
+		}
+	}
+	for _, nonQ := range []string{"Schedule a meeting at 2:30 PM", "Add task for today", "I don't need reminder for CybeRisk"} {
+		if isScheduleOrListQuery(nonQ) {
+			t.Fatalf("did not expect %q to match schedule/list query", nonQ)
+		}
+	}
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	now := time.Date(2026, 12, 19, 10, 50, 0, 0, loc)
+	reminders := []Reminder{
+		{ID: 1, Title: "Meeting @ 2:30 PM IST", RemindAt: time.Date(2026, 12, 19, 14, 0, 0, 0, loc)},
+		{ID: 2, Title: "Tomorrow review", RemindAt: time.Date(2026, 12, 20, 14, 15, 0, 0, loc)},
+	}
+	tasks := []Task{{ID: 2, Title: "Finish Phase-1 of CybeRisk - RAMS", DueDate: "2026-12-19"}}
+
+	todayOnly := formatScheduleSummary(now, reminders, tasks, nil, loc, false)
+	if strings.Contains(todayOnly, "Tomorrow review") || strings.Contains(todayOnly, "Upcoming Reminders") {
+		t.Fatalf("today-only schedule should exclude future-day reminders:\n%s", todayOnly)
+	}
+	for _, want := range []string{"2:00 PM — Meeting @ 2:30 PM IST", "Finish Phase-1 of CybeRisk - RAMS"} {
+		if !strings.Contains(todayOnly, want) {
+			t.Fatalf("missing %q in today-only schedule:\n%s", want, todayOnly)
+		}
+	}
+
+	withUpcoming := formatScheduleSummary(now, reminders, tasks, nil, loc, true)
+	if !strings.Contains(withUpcoming, "Tomorrow review") {
+		t.Fatalf("expected upcoming reminder when includeUpcoming=true:\n%s", withUpcoming)
+	}
+}
+
+func TestCasualSocialMessageOmitsState(t *testing.T) {
+	for _, s := range []string{"Superb", "Thank you!", "Heyyy", "Awesome 👍", "ok"} {
+		if !isCasualSocialMessage(s) {
+			t.Fatalf("expected %q to be treated as casual social message", s)
+		}
+	}
+	for _, s := range []string{"Yes at 12:30 pm", "List my Schedule for Today", "Remind me in 5 mins"} {
+		if isCasualSocialMessage(s) {
+			t.Fatalf("did not expect %q to be treated as casual social message", s)
+		}
+	}
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	prompt := buildAssistantUserPrompt(AIContextPayload{
+		NowLocal:    "2026-12-19 10:55:00 +05:30 (Saturday)",
+		Timezone:    "Asia/Kolkata",
+		UserMessage: "Superb",
+		OmitState:   true,
+		Reminders:   []Reminder{{ID: 1, Title: "Secret reminder", RemindAt: time.Now()}},
+	}, loc)
+	if strings.Contains(prompt, "Secret reminder") || strings.Contains(prompt, "<current_database_state>") {
+		t.Fatalf("expected database state to be omitted for casual message:\n%s", prompt)
+	}
+}
+
+func TestSkillMarkdownLoaderAndPrompt(t *testing.T) {
+	svc := &AssistantService{
+		cfg: AssistantConfig{SkillFile: "../WINGMAN_SKILL.md"},
+	}
+	skill := svc.loadSkillMarkdown()
+	if !strings.Contains(skill, "WingMan") || !strings.Contains(skill, "Humanizer") {
+		t.Fatalf("expected WINGMAN_SKILL.md to load cleanly, got len=%d", len(skill))
+	}
+	sys := buildAssistantSystemPrompt(skill, "Your name is WingMan.")
+	if !strings.Contains(sys, "<executive_skill_playbook>") || !strings.Contains(sys, "Core Capabilities & Workflows") {
+		t.Fatalf("expected skill playbook in system prompt")
+	}
+}
+
+func TestGeminiRoundRobinRotationAndFailover(t *testing.T) {
+	var usedKeys []string
+	failFirst := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		k := r.Header.Get("x-goog-api-key")
+		usedKeys = append(usedKeys, k)
+		if failFirst && k == "key-1" {
+			failFirst = false
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":429,"message":"quota exceeded"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reply\":\"All set.\",\"actions\":[]}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	client := NewAIClient("gemini", "", "", []string{"key-1,key-2", "key-3", "key-4", "key-2"}, "gemini-2.5-flash", "", "", loc)
+	client.geminiBaseURL = srv.URL
+
+	if client.GeminiKeyCount() != 4 {
+		t.Fatalf("expected 4 deduplicated keys, got %d", client.GeminiKeyCount())
+	}
+
+	// Call 1 starts at key-1 -> 429 -> immediately rotates to key-2 and succeeds
+	// Calls 2,3,4,5 advance round-robin starting positions
+	for i := 0; i < 5; i++ {
+		resp, err := client.Analyze(context.Background(), AIContextPayload{
+			NowLocal:    "2026-12-21 22:45:00 +05:30 (Monday)",
+			Timezone:    "Asia/Kolkata",
+			UserMessage: "Hi",
+		})
+		if err != nil || resp.Reply != "All set." {
+			t.Fatalf("Analyze call %d failed: resp=%#v err=%v", i, resp, err)
+		}
+	}
+
+	want := []string{"key-1", "key-2", "key-2", "key-3", "key-4", "key-1"}
+	if len(usedKeys) != len(want) {
+		t.Fatalf("expected key sequence %v, got %v", want, usedKeys)
+	}
+	for i := range want {
+		if usedKeys[i] != want[i] {
+			t.Fatalf("at index %d: got %q, want %q (full=%v)", i, usedKeys[i], want[i], usedKeys)
+		}
+	}
+}
+
+func TestHealthEndpoint(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dbPath := filepath.Join(t.TempDir(), "health_test.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	store, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+	svc := NewAssistantService(im, store, AssistantConfig{
+		AIProvider:    "gemini",
+		GeminiAPIKeys: []string{"k1", "k2", "k3", "k4"},
+		GeminiModel:   "gemini-2.5-flash",
+		Location:      time.UTC,
+	})
+
+	r := gin.New()
+	h := buildHealthHandler(time.Now().Add(-5*time.Minute), im, svc)
+	r.GET("/health", h)
+	r.HEAD("/health", h)
+
+	// HEAD /health
+	wHead := httptest.NewRecorder()
+	r.ServeHTTP(wHead, httptest.NewRequest(http.MethodHead, "/health", nil))
+	if wHead.Code != http.StatusOK {
+		t.Fatalf("HEAD /health returned %d", wHead.Code)
+	}
+
+	// GET /health?db=1
+	wGet := httptest.NewRecorder()
+	r.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, "/health?db=1", nil))
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET /health?db=1 returned %d: %s", wGet.Code, wGet.Body.String())
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(wGet.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid health JSON: %v", err)
+	}
+	if body["status"] != "ok" || body["db_ok"] != true || body["db_driver"] != "sqlite" {
+		t.Fatalf("unexpected health body: %#v", body)
+	}
+	aiMap := body["ai"].(map[string]interface{})
+	if int(aiMap["gemini_keys"].(float64)) != 4 {
+		t.Fatalf("expected gemini_keys=4, got %#v", aiMap)
+	}
+}
+
+func TestScheduleCreateAlterDeleteMuteRecurrenceAndStaleExpiry(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "features_test.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	store, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	ctx := context.Background()
+	phone := "919360406137"
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, loc)
+
+	// 1. Create schedule with From & To + deduplication + overlap detection
+	from1 := time.Date(2026, 12, 22, 14, 0, 0, 0, loc)
+	to1 := time.Date(2026, 12, 22, 15, 0, 0, 0, loc)
+	id1, conflicts, err := store.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:        phone,
+		Title:        "Design Review",
+		ItemType:     "MEETING",
+		ScheduleFrom: &from1,
+		ScheduleTo:   &to1,
+		RemindAt:     from1.Add(-15 * time.Minute),
+	})
+	if err != nil || id1 <= 0 || len(conflicts) != 0 {
+		t.Fatalf("CreateSchedule 1 failed: id=%d conflicts=%d err=%v", id1, len(conflicts), err)
+	}
+
+	// Duplicate guard returns existing id
+	dupID, _, err := store.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:    phone,
+		Title:    "Design Review",
+		RemindAt: from1.Add(-14 * time.Minute),
+	})
+	if err != nil || dupID != id1 {
+		t.Fatalf("expected deduplication to return id=%d, got %d (err=%v)", id1, dupID, err)
+	}
+
+	// Overlapping meeting detects conflict
+	from2 := time.Date(2026, 12, 22, 14, 30, 0, 0, loc)
+	to2 := time.Date(2026, 12, 22, 15, 30, 0, 0, loc)
+	id2, conflicts2, err := store.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:        phone,
+		Title:        "Client Call",
+		ItemType:     "MEETING",
+		ScheduleFrom: &from2,
+		ScheduleTo:   &to2,
+		RemindAt:     from2.Add(-15 * time.Minute),
+	})
+	if err != nil || id2 <= 0 || len(conflicts2) != 1 || conflicts2[0].ID != id1 {
+		t.Fatalf("expected overlap conflict with #%d, got %#v (err=%v)", id1, conflicts2, err)
+	}
+
+	// 2. Alter schedule (status, type, title)
+	if err := store.AlterReminder(ctx, phone, id2, AlterReminderParams{
+		Title:  "Client Sync",
+		Status: "IN_PROGRESS",
+	}); err != nil {
+		t.Fatalf("AlterReminder failed: %v", err)
+	}
+
+	// 3. Mute item (from, to) & global DND
+	muteFrom := time.Date(2026, 12, 22, 13, 0, 0, 0, loc)
+	muteTo := time.Date(2026, 12, 22, 16, 0, 0, 0, loc)
+	if err := store.MuteReminder(ctx, phone, id1, muteFrom, muteTo); err != nil {
+		t.Fatalf("MuteReminder failed: %v", err)
+	}
+	active, _ := store.ListActiveReminders(ctx, phone)
+	if len(active) != 2 || !isWithinMuteWindow(active[0].MutedFrom, active[0].MutedTo, from1) {
+		t.Fatalf("expected muted window on #%d", id1)
+	}
+	if err := store.SetGlobalDND(ctx, phone, muteFrom, muteTo); err != nil {
+		t.Fatalf("SetGlobalDND failed: %v", err)
+	}
+	if !store.IsGlobalDNDActive(phone, from1) {
+		t.Fatalf("expected global DND active")
+	}
+
+	// 4. Single-date reminder fires ONCE (MaxRepeats=1) and marks DONE (no 3x repeat)
+	singleID, _, err := store.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:    phone,
+		Title:    "One-time ping",
+		RemindAt: now.Add(-1 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule single failed: %v", err)
+	}
+	due, _ := store.GetDueReminders(ctx, now)
+	if len(due) != 1 || due[0].ID != singleID {
+		t.Fatalf("expected single due reminder #%d, got %#v", singleID, due)
+	}
+	if err := store.AdvanceReminderAfterSend(ctx, due[0], now, 5*time.Minute, loc); err != nil {
+		t.Fatalf("AdvanceReminderAfterSend single failed: %v", err)
+	}
+	dueAfter, _ := store.GetDueReminders(ctx, now.Add(10*time.Minute))
+	if len(dueAfter) != 0 {
+		t.Fatalf("single-shot reminder should NOT repeat, got %#v", dueAfter)
+	}
+
+	// 5. Daily recurring reminder advances to next day automatically (zero AI calls)
+	dailyFrom := time.Date(2026, 12, 22, 8, 30, 0, 0, loc)
+	dailyID, _, err := store.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:        phone,
+		Title:        "Daily Standup",
+		ItemType:     "HABIT",
+		ScheduleFrom: &dailyFrom,
+		RemindAt:     dailyFrom,
+		Recurrence:   "DAILY",
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule daily failed: %v", err)
+	}
+	dueDaily, _ := store.GetDueReminders(ctx, now)
+	if len(dueDaily) != 1 || dueDaily[0].ID != dailyID {
+		t.Fatalf("expected daily due reminder #%d, got %#v", dailyID, dueDaily)
+	}
+	if err := store.AdvanceReminderAfterSend(ctx, dueDaily[0], now, 5*time.Minute, loc); err != nil {
+		t.Fatalf("AdvanceReminderAfterSend daily failed: %v", err)
+	}
+	remList, _ := store.ListActiveReminders(ctx, phone)
+	foundNextDay := false
+	for _, r := range remList {
+		if r.ID == dailyID && r.RemindAt.In(loc).Day() == 23 {
+			foundNextDay = true
+		}
+	}
+	if !foundNextDay {
+		t.Fatalf("expected daily reminder #%d to advance to Dec 23", dailyID)
+	}
+
+	// 6. Stale one-time reminder (>2h old) expires automatically instead of firing days late
+	zombieID, _, err := store.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:    phone,
+		Title:    "Old missed meeting",
+		RemindAt: now.Add(-10 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule zombie failed: %v", err)
+	}
+	expiredCount, err := store.ExpireStaleReminders(ctx, now, 2*time.Hour, loc)
+	if err != nil || expiredCount != 1 {
+		t.Fatalf("expected 1 expired stale reminder, got %d (err=%v)", expiredCount, err)
+	}
+	_ = zombieID
+
+	// 7. Delete reminder & task
+	if err := store.DeleteReminder(ctx, phone, id2); err != nil {
+		t.Fatalf("DeleteReminder failed: %v", err)
+	}
+	tID, err := store.CreateTask(ctx, phone, "Client deliverable", "TASK", "2026-12-22", "IN_PROGRESS", "NONE", nil, nil)
+	if err != nil || tID <= 0 {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+	if err := store.DeleteTask(ctx, phone, tID); err != nil {
+		t.Fatalf("DeleteTask failed: %v", err)
+	}
+}
+
+func TestZeroCostNaturalActionsAndGeminiThinkingZero(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "zerocost_test.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	store, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	svc := NewAssistantService(im, store, AssistantConfig{
+		Location: loc,
+		Debounce: 0,
+	})
+	ctx := context.Background()
+	phone := "919360406137"
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, loc)
+
+	// Casual greeting & ack handled at 0 API cost
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "Heyyy", now); !ok || reply == "" {
+		t.Fatalf("expected zero-cost greeting reply, got ok=%v reply=%q", ok, reply)
+	}
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "Thanks!", now); !ok || reply != "Anytime." {
+		t.Fatalf("expected zero-cost thanks reply, got ok=%v reply=%q", ok, reply)
+	}
+
+	// Natural #ID actions: snooze, mute, unmute, done, delete, dnd
+	remID, _, err := store.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:    phone,
+		Title:    "Sync with Priyal",
+		RemindAt: now.Add(30 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule failed: %v", err)
+	}
+
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "find Priyal", now); !ok || !strings.Contains(reply, "Sync with Priyal") {
+		t.Fatalf("expected zero-cost find match, got ok=%v reply=%q", ok, reply)
+	}
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "snooze #1 for 20 minutes", now); !ok || !strings.Contains(reply, "Snoozed #1") {
+		t.Fatalf("expected zero-cost snooze, got ok=%v reply=%q", ok, reply)
+	}
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "mute #1 for 2 hours", now); !ok || !strings.Contains(reply, "Muted #1") {
+		t.Fatalf("expected zero-cost mute, got ok=%v reply=%q", ok, reply)
+	}
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "unmute #1", now); !ok || !strings.Contains(reply, "Unmuted #1") {
+		t.Fatalf("expected zero-cost unmute, got ok=%v reply=%q", ok, reply)
+	}
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "dnd for 1 hour", now); !ok || !strings.Contains(reply, "Focus DND") {
+		t.Fatalf("expected zero-cost dnd, got ok=%v reply=%q", ok, reply)
+	}
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "dnd off", now); !ok || !strings.Contains(reply, "cleared") {
+		t.Fatalf("expected zero-cost dnd off, got ok=%v reply=%q", ok, reply)
+	}
+	if reply, ok := svc.tryZeroCostNaturalAction(ctx, phone, "delete #1", now); !ok || !strings.Contains(reply, "Removed #1") {
+		t.Fatalf("expected zero-cost delete, got ok=%v reply=%q", ok, reply)
+	}
+	_ = remID
+
+	// Complex natural-language scheduling must still go to AI
+	if _, ok := svc.tryZeroCostNaturalAction(ctx, phone, "Schedule meeting tomorrow 2:30 PM to 3:30 PM", now); ok {
+		t.Fatalf("complex scheduling should fall through to AI, not fast-path")
+	}
+
+	// Verify thinkingBudget: 0 is sent for gemini-2.5-flash
+	var capturedThinking float64 = -1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gc := body["generationConfig"].(map[string]interface{})
+		tc := gc["thinkingConfig"].(map[string]interface{})
+		capturedThinking = tc["thinkingBudget"].(float64)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reply\":\"Scheduled.\",\"actions\":[]}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewAIClient("gemini", "", "", []string{"k1"}, "gemini-2.5-flash", "", "", loc)
+	client.geminiBaseURL = srv.URL
+	if _, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-22 10:00", Timezone: "Asia/Kolkata", UserMessage: "Schedule meeting"}); err != nil {
+		t.Fatalf("Analyze failed: %v", err)
+	}
+	if capturedThinking != 0 {
+		t.Fatalf("expected thinkingBudget=0 for gemini-2.5-flash, got %v", capturedThinking)
+	}
+}
+
+func TestGeminiCooldownOn403(t *testing.T) {
+	var hits []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		k := r.Header.Get("x-goog-api-key")
+		hits = append(hits, k)
+		if k == "dead-key" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reply\":\"Hi!\",\"actions\":[]}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	client := NewAIClient("gemini", "", "", []string{"dead-key", "good-key"}, "gemini-3.5-flash-lite", "", "", loc)
+	client.geminiBaseURL = srv.URL
+
+	for i := 0; i < 3; i++ {
+		if _, err := client.Analyze(context.Background(), AIContextPayload{NowLocal: "2026-12-21 23:25", Timezone: "Asia/Kolkata", UserMessage: "Hi"}); err != nil {
+			t.Fatalf("Analyze %d failed: %v", i, err)
+		}
+	}
+
+	deadHits := 0
+	for _, h := range hits {
+		if h == "dead-key" {
+			deadHits++
+		}
+	}
+	if deadHits != 1 {
+		t.Fatalf("expected dead-key to be cooled down after 1st 403 (hits=%v)", hits)
+	}
+}

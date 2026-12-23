@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: flarenet-msg-assistant
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: DATABASE_URL
+        sync: false
+      - key: GLOBAL_API_KEY
+        generateValue: true
+      - key: DASHBOARD_USER
+        value: "admin"
+      - key: DASHBOARD_PASS
+        sync: false
+      - key: ALLOWED_SENDER_PHONES
+        value: "919360406137"
+      - key: ASSISTANT_INSTANCE_NAME
+        value: "WingMan"
+      - key: AI_PROVIDER
+        value: "gemini"
+      - key: GEMINI_API_KEYS
+        sync: false
+      - key: GEMINI_MODEL
+        value: "gemini-3.5-flash-lite"
+      - key: APP_TIMEZONE
+        value: "Asia/Kolkata"
+      - key: DAILY_BRIEFING_TIME
+        value: "08:00"
+      - key: ASSISTANT_DEBOUNCE_MS
+        value: "0"
+      - key: ASSISTANT_SKILL_FILE
+        value: "../WINGMAN_SKILL.md"
+      - key: ASSISTANT_SYSTEM_PROMPT
+        value: "Your name is WingMan."

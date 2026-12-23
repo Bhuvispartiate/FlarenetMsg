@@ -23,3 +23,6 @@ dbdata/*
 *.db-journal
 *.db-wal
 *.db-shm
+training-data/
+.neon
+node_modules/

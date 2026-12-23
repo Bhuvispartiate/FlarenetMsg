@@ -1,0 +1,9 @@
+.git/
+.env
+*.db
+*.db-*
+*.exe
+training-data/
+logs/
+.neon
+node_modules/

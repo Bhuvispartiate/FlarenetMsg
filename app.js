@@ -480,7 +480,7 @@ async function connectInstance() {
     });
 
     const result = await res.json();
-    if (!res.ok) throw new Error(result.detail || 'Failed to create instance.');
+    if (!res.ok) throw new Error(result.error || result.detail || 'Failed to create instance.');
 
     const qrBase64 = result.data?.qrcode;
 

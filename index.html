@@ -24,17 +24,19 @@
         </div>
       </div>
       <h2 class="login-title">Sign In</h2>
-      <div class="form-group">
-        <label class="input-label" for="login-username">Username</label>
-        <input id="login-username" class="text-input" type="text" placeholder="Enter your username" autocomplete="off" />
-      </div>
-      <div class="form-group">
-        <label class="input-label" for="login-password">Password</label>
-        <input id="login-password" class="text-input" type="password" placeholder="Enter your password" autocomplete="off" />
-      </div>
-      <button class="btn-submit" onclick="performLogin()">
-        Sign In
-      </button>
+      <form onsubmit="event.preventDefault(); performLogin();">
+        <div class="form-group">
+          <label class="input-label" for="login-username">Username</label>
+          <input id="login-username" class="text-input" type="text" placeholder="Enter your username" autocomplete="off" />
+        </div>
+        <div class="form-group">
+          <label class="input-label" for="login-password">Password</label>
+          <input id="login-password" class="text-input" type="password" placeholder="Enter your password" autocomplete="off" />
+        </div>
+        <button class="btn-submit" type="submit">
+          Sign In
+        </button>
+      </form>
       <div id="login-error-msg" class="alert-box error hidden"></div>
     </div>
   </div>

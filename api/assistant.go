@@ -1,0 +1,1485 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+const (
+	reminderRepeatInterval = 5 * time.Minute
+	urgentReminderRepeats  = 3
+	staleReminderCutoff    = 2 * time.Hour
+	maxOfflineMessageAge   = 10 * time.Minute
+	defaultDebounce        = time.Duration(0)
+)
+
+type AssistantConfig struct {
+	AllowedPhones      []string
+	AllowedSet         map[string]struct{}
+	InstanceName       string
+	TimezoneName       string
+	Location           *time.Location
+	BriefingHour       int
+	BriefingMinute     int
+	SystemPersona      string
+	SkillFile          string
+	Debounce           time.Duration
+	AIProvider         string
+	OllamaURL          string
+	OllamaModel        string
+	GeminiAPIKeys      []string
+	GeminiModel        string
+	GroqAPIKey         string
+	GroqModel          string
+}
+
+func LoadAssistantConfigFromEnv() AssistantConfig {
+	tzName := strings.TrimSpace(os.Getenv("APP_TIMEZONE"))
+	if tzName == "" {
+		tzName = "Asia/Kolkata"
+	}
+	loc, err := time.LoadLocation(tzName)
+	if err != nil {
+		fmt.Printf("[AI] Invalid APP_TIMEZONE '%s', falling back to UTC+05:30: %v\n", tzName, err)
+		loc = time.FixedZone("IST", 5*3600+30*60)
+	}
+
+	bHour, bMin := parseHourMinute(os.Getenv("DAILY_BRIEFING_TIME"), 8, 0)
+
+	debounce := defaultDebounce
+	if rawMs := strings.TrimSpace(os.Getenv("ASSISTANT_DEBOUNCE_MS")); rawMs != "" {
+		if ms, err := strconv.Atoi(rawMs); err == nil && ms >= 0 {
+			debounce = time.Duration(ms) * time.Millisecond
+		}
+	}
+
+	allowedList, allowedSet := parseAllowedPhones(os.Getenv("ALLOWED_SENDER_PHONES"))
+
+	return AssistantConfig{
+		AllowedPhones:  allowedList,
+		AllowedSet:     allowedSet,
+		InstanceName:   strings.TrimSpace(os.Getenv("ASSISTANT_INSTANCE_NAME")),
+		TimezoneName:   tzName,
+		Location:       loc,
+		BriefingHour:   bHour,
+		BriefingMinute: bMin,
+		SystemPersona:  strings.TrimSpace(os.Getenv("ASSISTANT_SYSTEM_PROMPT")),
+		SkillFile:      strings.TrimSpace(os.Getenv("ASSISTANT_SKILL_FILE")),
+		Debounce:       debounce,
+		AIProvider:     strings.TrimSpace(os.Getenv("AI_PROVIDER")),
+		OllamaURL:      strings.TrimSpace(os.Getenv("OLLAMA_URL")),
+		OllamaModel:    strings.TrimSpace(os.Getenv("OLLAMA_MODEL")),
+		GeminiAPIKeys:  parseAPIKeyList(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:    strings.TrimSpace(os.Getenv("GEMINI_MODEL")),
+		GroqAPIKey:     strings.TrimSpace(os.Getenv("GROQ_API_KEY")),
+		GroqModel:      strings.TrimSpace(os.Getenv("GROQ_MODEL")),
+	}
+}
+
+func parseHourMinute(raw string, defH, defM int) (int, int) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defH, defM
+	}
+	parts := strings.Split(raw, ":")
+	if len(parts) != 2 {
+		return defH, defM
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return defH, defM
+	}
+	return h, m
+}
+
+func parseAllowedPhones(raw string) ([]string, map[string]struct{}) {
+	set := make(map[string]struct{})
+	var list []string
+	for _, part := range strings.Split(raw, ",") {
+		norm := normalizePhone(part)
+		if norm == "" {
+			continue
+		}
+		if _, exists := set[norm]; !exists {
+			set[norm] = struct{}{}
+			list = append(list, norm)
+		}
+	}
+	return list, set
+}
+
+type messageBatch struct {
+	wm    *WhatsAppManager
+	lines []string
+	timer *time.Timer
+}
+
+type AssistantService struct {
+	cfg   AssistantConfig
+	store *AssistantStore
+	ai    *AIClient
+	im    *InstanceManager
+
+	mu      sync.Mutex
+	batches map[string]*messageBatch
+
+	skillMu      sync.RWMutex
+	skillModTime time.Time
+	skillContent string
+}
+
+func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg AssistantConfig) *AssistantService {
+	ai := NewAIClient(cfg.AIProvider, cfg.OllamaURL, cfg.OllamaModel, cfg.GeminiAPIKeys, cfg.GeminiModel, cfg.GroqAPIKey, cfg.GroqModel, cfg.Location)
+	if len(cfg.AllowedPhones) == 0 {
+		fmt.Println("[AI] WARN: ALLOWED_SENDER_PHONES is empty — incoming messages will not trigger AI replies.")
+	} else {
+		fmt.Printf("[AI] Assistant allowlist loaded (%d phone(s)), timezone=%s, briefing=%02d:%02d\n",
+			len(cfg.AllowedPhones), cfg.TimezoneName, cfg.BriefingHour, cfg.BriefingMinute)
+	}
+	if !ai.IsConfigured() {
+		fmt.Println("[AI] WARN: No GEMINI_API_KEYS, GROQ_API_KEY, or OLLAMA_URL configured yet.")
+	} else {
+		fmt.Printf("[AI] Provider order: %v (gemini_keys=%d, gemini_model=%s, ollama=%s)\n",
+			ai.providerOrder(), ai.GeminiKeyCount(), cfg.GeminiModel, cfg.OllamaModel)
+	}
+
+	svc := &AssistantService{
+		cfg:     cfg,
+		store:   store,
+		ai:      ai,
+		im:      im,
+		batches: make(map[string]*messageBatch),
+	}
+	if skill := svc.loadSkillMarkdown(); skill != "" {
+		fmt.Printf("[AI] Loaded executive skill playbook (%d bytes)\n", len(skill))
+	}
+	return svc
+}
+
+func (a *AssistantService) loadSkillMarkdown() string {
+	candidates := []string{}
+	if a.cfg.SkillFile != "" {
+		candidates = append(candidates, a.cfg.SkillFile)
+	}
+	candidates = append(candidates, "WINGMAN_SKILL.md", "../WINGMAN_SKILL.md")
+
+	for _, path := range candidates {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		a.skillMu.RLock()
+		if !a.skillModTime.IsZero() && info.ModTime().Equal(a.skillModTime) && a.skillContent != "" {
+			cached := a.skillContent
+			a.skillMu.RUnlock()
+			return cached
+		}
+		a.skillMu.RUnlock()
+
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(string(raw))
+		a.skillMu.Lock()
+		a.skillModTime = info.ModTime()
+		a.skillContent = text
+		a.skillMu.Unlock()
+		return text
+	}
+	return ""
+}
+
+type incomingKind int
+
+const (
+	kindIgnore incomingKind = iota
+	kindText
+	kindUnsupportedMedia
+)
+
+func classifyMessage(msg *waProto.Message) (incomingKind, string) {
+	if msg == nil {
+		return kindIgnore, ""
+	}
+	if text := strings.TrimSpace(msg.GetConversation()); text != "" {
+		return kindText, text
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil {
+		if text := strings.TrimSpace(ext.GetText()); text != "" {
+			return kindText, text
+		}
+	}
+	if msg.GetReactionMessage() != nil || msg.GetStickerMessage() != nil ||
+		msg.GetProtocolMessage() != nil || msg.GetSenderKeyDistributionMessage() != nil ||
+		msg.GetPollUpdateMessage() != nil {
+		return kindIgnore, ""
+	}
+	if msg.GetAudioMessage() != nil || msg.GetImageMessage() != nil ||
+		msg.GetVideoMessage() != nil || msg.GetDocumentMessage() != nil ||
+		msg.GetLocationMessage() != nil || msg.GetContactMessage() != nil {
+		return kindUnsupportedMedia, ""
+	}
+	return kindIgnore, ""
+}
+
+func collapseTrailingRepeats(word string) string {
+	runes := []rune(word)
+	if len(runes) <= 1 {
+		return word
+	}
+	last := runes[len(runes)-1]
+	i := len(runes) - 1
+	for i > 0 && runes[i-1] == last {
+		i--
+	}
+	return string(runes[:i+1])
+}
+
+func isExactAckText(text string) bool {
+	cleaned := strings.TrimSpace(strings.ToLower(text))
+	cleaned = strings.TrimRight(cleaned, ".!?,")
+	switch cleaned {
+	case "done", "ok", "okay", "got it", "ack", "noted", "finished", "completed", "stop":
+		return true
+	}
+	collapsed := collapseTrailingRepeats(cleaned)
+	switch collapsed {
+	case "done", "ok", "okay", "yess", "yes":
+		return collapsed != "yess"
+	default:
+		return false
+	}
+}
+
+func (a *AssistantService) isInstanceAllowed(instanceName string) bool {
+	if a.cfg.InstanceName == "" {
+		return true
+	}
+	return strings.EqualFold(a.cfg.InstanceName, instanceName)
+}
+
+func (a *AssistantService) resolveSenderPhone(wm *WhatsAppManager, info types.MessageInfo) string {
+	candidates := []types.JID{info.Sender, info.SenderAlt}
+	for _, jid := range candidates {
+		if jid.IsEmpty() {
+			continue
+		}
+		if jid.Server == types.DefaultUserServer && jid.User != "" {
+			return normalizePhone(jid.User)
+		}
+	}
+
+	if info.Sender.Server == types.HiddenUserServer && wm != nil && wm.client != nil && wm.client.Store != nil && wm.client.Store.LIDs != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		pn, err := wm.client.Store.LIDs.GetPNForLID(ctx, info.Sender)
+		if err == nil && !pn.IsEmpty() && pn.User != "" {
+			return normalizePhone(pn.User)
+		}
+	}
+	return ""
+}
+
+func (a *AssistantService) HandleIncomingMessage(wm *WhatsAppManager, evt *events.Message) {
+	if a == nil || evt == nil || wm == nil {
+		return
+	}
+	if !a.isInstanceAllowed(wm.instanceName) {
+		return
+	}
+	if evt.Info.IsFromMe || evt.Info.IsGroup || evt.Info.Chat.Server == types.BroadcastServer {
+		return
+	}
+	if len(a.cfg.AllowedSet) == 0 {
+		return
+	}
+	if !evt.Info.Timestamp.IsZero() && time.Since(evt.Info.Timestamp) > maxOfflineMessageAge {
+		return
+	}
+
+	senderPhone := a.resolveSenderPhone(wm, evt.Info)
+	if senderPhone == "" {
+		fmt.Printf("[AI] Could not resolve phone for sender=%s alt=%s\n", evt.Info.Sender.String(), evt.Info.SenderAlt.String())
+		return
+	}
+	if _, ok := a.cfg.AllowedSet[senderPhone]; !ok {
+		fmt.Printf("[AI] Ignored message from non-allowlisted number: %s\n", senderPhone)
+		return
+	}
+
+	kind, text := classifyMessage(evt.Message)
+	switch kind {
+	case kindIgnore:
+		return
+	case kindUnsupportedMedia:
+		_, _ = wm.SendTextMessage(senderPhone, "Text-only assistant — please type your request.")
+		return
+	case kindText:
+		lowerCmd := strings.TrimSpace(strings.ToLower(text))
+		if lowerCmd == "clear chat history" || lowerCmd == "reset memory" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := a.store.ClearChatHistory(ctx, senderPhone)
+			cancel()
+			if err == nil {
+				_, _ = wm.SendTextMessage(senderPhone, "✓ Cleared conversation memory.")
+				return
+			}
+		}
+		if isExactAckText(text) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			acked, err := a.store.AcknowledgeNotifyingReminders(ctx, senderPhone, a.cfg.Location)
+			cancel()
+			if err == nil && len(acked) > 0 {
+				var titles []string
+				for _, r := range acked {
+					titles = append(titles, "• "+r.Title)
+				}
+				_, _ = wm.SendTextMessage(senderPhone, fmt.Sprintf("✓ Marked as done:\n%s", strings.Join(titles, "\n")))
+				return
+			}
+		}
+		a.enqueueDebouncedMessage(wm, senderPhone, text)
+	}
+}
+
+func (a *AssistantService) enqueueDebouncedMessage(wm *WhatsAppManager, phone, text string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.cfg.Debounce <= 0 {
+		go a.processTurn(wm, phone, text)
+		return
+	}
+
+	batch, exists := a.batches[phone]
+	if exists && batch.timer != nil {
+		batch.timer.Stop()
+		batch.lines = append(batch.lines, text)
+		batch.wm = wm
+	} else {
+		batch = &messageBatch{
+			wm:    wm,
+			lines: []string{text},
+		}
+		a.batches[phone] = batch
+	}
+
+	batch.timer = time.AfterFunc(a.cfg.Debounce, func() {
+		a.mu.Lock()
+		b, ok := a.batches[phone]
+		if !ok {
+			a.mu.Unlock()
+			return
+		}
+		combined := strings.Join(b.lines, "\n")
+		targetWM := b.wm
+		delete(a.batches, phone)
+		a.mu.Unlock()
+
+		a.processTurn(targetWM, phone, combined)
+	})
+}
+
+func (a *AssistantService) sendTyping(wm *WhatsAppManager, phone string, composing bool) {
+	if wm == nil || wm.client == nil || !wm.client.IsConnected() {
+		return
+	}
+	jid := types.NewJID(normalizePhone(phone), types.DefaultUserServer)
+	state := types.ChatPresencePaused
+	if composing {
+		state = types.ChatPresenceComposing
+	}
+	_ = wm.client.SendChatPresence(context.Background(), jid, state, types.ChatPresenceMediaText)
+}
+
+func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+	defer cancel()
+
+	nowLocal := time.Now().In(a.cfg.Location)
+	if reply, handled := a.tryZeroCostNaturalAction(ctx, phone, userText, nowLocal); handled {
+		fmt.Printf("[AI] Zero-quota fast reply for %s\n", phone)
+		if _, err := wm.SendTextMessage(phone, reply); err != nil {
+			fmt.Printf("[AI] Failed to send fast reply to %s: %v\n", phone, err)
+		}
+		return
+	}
+
+	if !a.ai.IsConfigured() {
+		_, _ = wm.SendTextMessage(phone, "⚠️ AI is not configured yet. Please set GEMINI_API_KEYS, GROQ_API_KEY, or OLLAMA_URL in .env.")
+		return
+	}
+
+	a.sendTyping(wm, phone, true)
+	defer a.sendTyping(wm, phone, false)
+
+	history, err := a.store.GetRecentHistory(ctx, phone, 8)
+	if err != nil {
+		fmt.Printf("[AI] History load warning: %v\n", err)
+	}
+	reminders, err := a.store.ListActiveReminders(ctx, phone)
+	if err != nil {
+		fmt.Printf("[AI] Reminders load warning: %v\n", err)
+	}
+	tasks, err := a.store.ListOpenTasks(ctx, phone)
+	if err != nil {
+		fmt.Printf("[AI] Tasks load warning: %v\n", err)
+	}
+	notes, err := a.store.ListRecentNotes(ctx, phone, 10)
+	if err != nil {
+		fmt.Printf("[AI] Notes load warning: %v\n", err)
+	}
+
+	if isScheduleOrListQuery(userText) {
+		fmt.Printf("[AI] Direct schedule/list reply for %s...\n", phone)
+		includeUpcoming := !strings.Contains(strings.ToLower(userText), "today")
+		reply := formatScheduleSummary(nowLocal, reminders, tasks, notes, a.cfg.Location, includeUpcoming)
+		if _, err := wm.SendTextMessage(phone, reply); err != nil {
+			fmt.Printf("[AI] Failed to send reply to %s: %v\n", phone, err)
+		}
+		return
+	}
+
+	fmt.Printf("[AI] Processing message from %s via instance '%s'...\n", phone, wm.instanceName)
+	omitState := isCasualSocialMessage(userText)
+	payload := AIContextPayload{
+		NowLocal:      nowLocal.Format("2006-01-02 15:04:05 -07:00 (Monday)"),
+		Timezone:      a.cfg.TimezoneName,
+		UserMessage:   userText,
+		OmitState:     omitState,
+		History:       history,
+		Reminders:     reminders,
+		OpenTasks:     tasks,
+		RecentNotes:   notes,
+		SkillMarkdown: a.loadSkillMarkdown(),
+		CustomPersona: a.cfg.SystemPersona,
+	}
+	res, err := a.ai.Analyze(ctx, payload)
+	if err != nil {
+		fmt.Printf("[AI] Analyze failed: %v\n", err)
+		_, _ = wm.SendTextMessage(phone, "⚠️ AI is temporarily unavailable (rate limit or network issue). Please retry in a moment.")
+		return
+	}
+
+	if needsActionConsistencyRetry(userText, res) {
+		fmt.Printf("[AI] Reply claimed an action with empty actions[]; retrying once for %s\n", phone)
+		payload.CorrectiveNote = "Your previous JSON claimed you saved, scheduled, updated, or completed an item, but 'actions' was empty []. Return valid JSON with the required action objects populated in 'actions'."
+		if retryRes, retryErr := a.ai.Analyze(ctx, payload); retryErr == nil && retryRes != nil {
+			res = retryRes
+		}
+	}
+
+	receipts := a.applyActions(ctx, phone, nowLocal, reminders, tasks, res.Actions)
+	if len(res.Actions) == 0 && strings.HasSuffix(strings.TrimSpace(res.Reply), ":") {
+		includeUpcoming := !strings.Contains(strings.ToLower(userText), "today")
+		res.Reply = formatScheduleSummary(nowLocal, reminders, tasks, notes, a.cfg.Location, includeUpcoming)
+	}
+	finalReply := formatReplyWithReceipts(res.Reply, receipts)
+
+	// Store only res.Reply in chat history so internal receipt lines are not echoed by future LLM turns.
+	if err := a.store.AppendChatTurn(ctx, phone, userText, res.Reply); err != nil {
+		fmt.Printf("[AI] Chat history save warning: %v\n", err)
+	}
+
+	if _, err := wm.SendTextMessage(phone, finalReply); err != nil {
+		fmt.Printf("[AI] Failed to send reply to %s: %v\n", phone, err)
+	}
+}
+
+func needsActionConsistencyRetry(userText string, res *AIActionResponse) bool {
+	if res == nil || len(res.Actions) > 0 {
+		return false
+	}
+	u := strings.ToLower(strings.TrimSpace(userText))
+	if strings.HasPrefix(u, "list") || strings.Contains(u, "timetable") || strings.HasPrefix(u, "what ") || strings.HasPrefix(u, "show ") {
+		return false
+	}
+	r := strings.ToLower(res.Reply)
+	claimPhrases := []string{
+		"reminder set",
+		"i'll remind you",
+		"i will remind you",
+		"i've added",
+		"i have added",
+		"added both",
+		"added two",
+		"meeting scheduled",
+		"i've scheduled",
+		"i have scheduled",
+		"i've updated",
+		"i have updated",
+		"marked your",
+		"marked as",
+		"you've completed",
+		"i've cancelled",
+		"i've canceled",
+		"i've noted",
+	}
+	for _, p := range claimPhrases {
+		if strings.Contains(r, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatReplyWithReceipts(reply string, receipts []string) string {
+	reply = strings.TrimSpace(reply)
+	if len(receipts) == 0 {
+		return reply
+	}
+	return reply + "\n\n" + strings.Join(receipts, "\n")
+}
+
+func resolveActionReminderTime(act AIAction, nowLocal time.Time, loc *time.Location) (time.Time, error) {
+	if act.DelayMinutes > 0 {
+		return nowLocal.Add(time.Duration(act.DelayMinutes) * time.Minute), nil
+	}
+	if strings.TrimSpace(act.LocalTime) != "" {
+		return parseFlexibleTime(act.LocalTime, loc)
+	}
+	if strings.TrimSpace(act.RemindAt) != "" {
+		return parseFlexibleTime(act.RemindAt, loc)
+	}
+	if strings.TrimSpace(act.ScheduleFrom) != "" {
+		fromT, err := parseFlexibleTime(act.ScheduleFrom, loc)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if strings.EqualFold(strings.TrimSpace(act.ItemType), "MEETING") && fromT.Sub(nowLocal) > 20*time.Minute {
+			return fromT.Add(-15 * time.Minute), nil
+		}
+		return fromT, nil
+	}
+	return time.Time{}, fmt.Errorf("missing reminder time")
+}
+
+func resolveTargetTaskIDs(act AIAction, openTasks []Task) []int64 {
+	if act.ID > 0 {
+		return []int64{act.ID}
+	}
+	needle := strings.ToLower(strings.TrimSpace(act.TitleMatch))
+	if needle == "" {
+		needle = strings.ToLower(strings.TrimSpace(act.Title))
+	}
+	if needle != "" {
+		var ids []int64
+		for _, t := range openTasks {
+			if strings.Contains(strings.ToLower(t.Title), needle) {
+				ids = append(ids, t.ID)
+			}
+		}
+		if len(ids) > 0 {
+			return ids
+		}
+	}
+	return nil
+}
+
+func parseMuteRange(act AIAction, nowLocal time.Time, loc *time.Location) (time.Time, time.Time, error) {
+	if act.Minutes > 0 {
+		return nowLocal, nowLocal.Add(time.Duration(act.Minutes) * time.Minute), nil
+	}
+	fromT := nowLocal
+	if strings.TrimSpace(act.MuteFrom) != "" {
+		t, err := parseFlexibleTime(act.MuteFrom, loc)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+		fromT = t
+	}
+	if strings.TrimSpace(act.MuteTo) == "" {
+		return fromT, fromT.Add(1 * time.Hour), nil
+	}
+	toT, err := parseFlexibleTime(act.MuteTo, loc)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	if !toT.After(fromT) {
+		return time.Time{}, time.Time{}, fmt.Errorf("mute_to must be after mute_from")
+	}
+	return fromT, toT, nil
+}
+
+func resolveTargetReminderIDs(act AIAction, active []Reminder) []int64 {
+	if act.ID > 0 {
+		return []int64{act.ID}
+	}
+	needle := strings.ToLower(strings.TrimSpace(act.TitleMatch))
+	if needle == "" {
+		needle = strings.ToLower(strings.TrimSpace(act.Title))
+	}
+	if needle != "" {
+		var ids []int64
+		for _, r := range active {
+			if strings.Contains(strings.ToLower(r.Title), needle) {
+				ids = append(ids, r.ID)
+			}
+		}
+		if len(ids) > 0 {
+			return ids
+		}
+	}
+	if len(active) == 1 {
+		return []int64{active[0].ID}
+	}
+	return nil
+}
+
+func resolveTargetReminderID(act AIAction, active []Reminder) int64 {
+	ids := resolveTargetReminderIDs(act, active)
+	if len(ids) == 0 {
+		return 0
+	}
+	return ids[0]
+}
+
+func reminderTitleByID(id int64, active []Reminder) string {
+	for _, r := range active {
+		if r.ID == id {
+			return r.Title
+		}
+	}
+	return ""
+}
+
+func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLocal time.Time, activeReminders []Reminder, openTasks []Task, actions []AIAction) []string {
+	var receipts []string
+	for _, act := range actions {
+		fmt.Printf("[AI] Action for %s: type=%s target=%s id=%d\n", phone, act.Type, act.Target, act.ID)
+		switch act.Type {
+		case "create_schedule", "create_reminder":
+			if strings.TrimSpace(act.Title) == "" {
+				continue
+			}
+			remindAt, err := resolveActionReminderTime(act, nowLocal, a.cfg.Location)
+			if err != nil {
+				fmt.Printf("[AI] Invalid reminder time (from=%q local_time=%q remind_at=%q): %v\n", act.ScheduleFrom, act.LocalTime, act.RemindAt, err)
+				continue
+			}
+			rec := normalizeRecurrence(act.Recurrence)
+			if rec == "NONE" && remindAt.Before(nowLocal.Add(-2*time.Minute)) {
+				fmt.Printf("[AI] Rejected past reminder time %s for %q\n", remindAt.Format(time.RFC3339), act.Title)
+				receipts = append(receipts, fmt.Sprintf("⚠️ _Skipped past time (%s) for \"%s\"_", remindAt.In(a.cfg.Location).Format("02 Jan, 3:04 PM"), act.Title))
+				continue
+			}
+
+			var fromPtr, toPtr *time.Time
+			if strings.TrimSpace(act.ScheduleFrom) != "" {
+				if ft, err := parseFlexibleTime(act.ScheduleFrom, a.cfg.Location); err == nil {
+					fromPtr = &ft
+				}
+			}
+			if strings.TrimSpace(act.ScheduleTo) != "" {
+				if tt, err := parseFlexibleTime(act.ScheduleTo, a.cfg.Location); err == nil {
+					toPtr = &tt
+				}
+			}
+
+			itemType := act.ItemType
+			if itemType == "" {
+				if act.Type == "create_schedule" || fromPtr != nil {
+					itemType = "MEETING"
+				} else {
+					itemType = "REMINDER"
+				}
+			}
+			maxRepeats := 1
+			if act.Urgent {
+				maxRepeats = urgentReminderRepeats
+			}
+
+			id, conflicts, err := a.store.CreateSchedule(ctx, CreateScheduleParams{
+				Phone:        phone,
+				Title:        act.Title,
+				ItemType:     itemType,
+				ScheduleFrom: fromPtr,
+				ScheduleTo:   toPtr,
+				RemindAt:     remindAt,
+				Recurrence:   rec,
+				Status:       act.Status,
+				MaxRepeats:   maxRepeats,
+			})
+			if err != nil {
+				fmt.Printf("[AI] CreateSchedule error: %v\n", err)
+				continue
+			}
+			recBadge := ""
+			if rec != "NONE" {
+				recBadge = " [" + strings.ToLower(rec) + "]"
+			}
+			receipts = append(receipts, fmt.Sprintf("✓ _#%d [%s]%s: %s (%s)_", id, normalizeItemType(itemType, "REMINDER"), recBadge, strings.TrimSpace(act.Title), remindAt.In(a.cfg.Location).Format("02 Jan, 3:04 PM")))
+			if len(conflicts) > 0 {
+				receipts = append(receipts, fmt.Sprintf("⚠️ _Schedule overlap with #%d: %s_", conflicts[0].ID, conflicts[0].Title))
+			}
+
+		case "alter_item", "update_reminder":
+			target := strings.ToLower(strings.TrimSpace(act.Target))
+			isTask := target == "task"
+			if target == "" && act.ID <= 0 && len(resolveTargetReminderIDs(act, activeReminders)) == 0 && len(resolveTargetTaskIDs(act, openTasks)) > 0 {
+				isTask = true
+			}
+			if isTask {
+				ids := resolveTargetTaskIDs(act, openTasks)
+				if len(ids) == 0 && act.ID > 0 {
+					ids = []int64{act.ID}
+				}
+				var fromPtr, toPtr *time.Time
+				if strings.TrimSpace(act.ScheduleFrom) != "" {
+					if ft, err := parseFlexibleTime(act.ScheduleFrom, a.cfg.Location); err == nil {
+						fromPtr = &ft
+					}
+				}
+				if strings.TrimSpace(act.ScheduleTo) != "" {
+					if tt, err := parseFlexibleTime(act.ScheduleTo, a.cfg.Location); err == nil {
+						toPtr = &tt
+					}
+				}
+				for _, tid := range ids {
+					if err := a.store.AlterTask(ctx, phone, tid, AlterTaskParams{
+						Title:        act.Title,
+						ItemType:     act.ItemType,
+						DueDate:      act.DueDate,
+						Status:       act.Status,
+						Recurrence:   act.Recurrence,
+						ScheduleFrom: fromPtr,
+						ScheduleTo:   toPtr,
+					}); err == nil {
+						receipts = append(receipts, fmt.Sprintf("✓ _Updated task #%d_", tid))
+					}
+				}
+				continue
+			}
+
+			targetID := resolveTargetReminderID(act, activeReminders)
+			if targetID <= 0 {
+				continue
+			}
+			var parsedRemind, fromPtr, toPtr *time.Time
+			if act.DelayMinutes > 0 || strings.TrimSpace(act.LocalTime) != "" || strings.TrimSpace(act.RemindAt) != "" || strings.TrimSpace(act.ScheduleFrom) != "" {
+				if t, err := resolveActionReminderTime(act, nowLocal, a.cfg.Location); err == nil && !t.Before(nowLocal.Add(-2*time.Minute)) {
+					parsedRemind = &t
+				}
+			}
+			if strings.TrimSpace(act.ScheduleFrom) != "" {
+				if ft, err := parseFlexibleTime(act.ScheduleFrom, a.cfg.Location); err == nil {
+					fromPtr = &ft
+				}
+			}
+			if strings.TrimSpace(act.ScheduleTo) != "" {
+				if tt, err := parseFlexibleTime(act.ScheduleTo, a.cfg.Location); err == nil {
+					toPtr = &tt
+				}
+			}
+			if err := a.store.AlterReminder(ctx, phone, targetID, AlterReminderParams{
+				Title:        act.Title,
+				ItemType:     act.ItemType,
+				Status:       act.Status,
+				ScheduleFrom: fromPtr,
+				ScheduleTo:   toPtr,
+				RemindAt:     parsedRemind,
+				Recurrence:   act.Recurrence,
+			}); err == nil {
+				receipts = append(receipts, fmt.Sprintf("✓ _Updated #%d_", targetID))
+			}
+
+		case "delete_item":
+			target := strings.ToLower(strings.TrimSpace(act.Target))
+			switch target {
+			case "task":
+				for _, tid := range resolveTargetTaskIDs(act, openTasks) {
+					if err := a.store.DeleteTask(ctx, phone, tid); err == nil {
+						receipts = append(receipts, fmt.Sprintf("✓ _Deleted task #%d_", tid))
+					}
+				}
+			case "note":
+				if act.ID > 0 {
+					if err := a.store.DeleteNote(ctx, phone, act.ID); err == nil {
+						receipts = append(receipts, fmt.Sprintf("✓ _Deleted note #%d_", act.ID))
+					}
+				}
+			default:
+				remIDs := resolveTargetReminderIDs(act, activeReminders)
+				for _, rid := range remIDs {
+					if err := a.store.DeleteReminder(ctx, phone, rid); err == nil {
+						receipts = append(receipts, fmt.Sprintf("✓ _Removed #%d_", rid))
+					}
+				}
+				if len(remIDs) == 0 && target == "" {
+					for _, tid := range resolveTargetTaskIDs(act, openTasks) {
+						if err := a.store.DeleteTask(ctx, phone, tid); err == nil {
+							receipts = append(receipts, fmt.Sprintf("✓ _Deleted task #%d_", tid))
+						}
+					}
+				}
+			}
+
+		case "mute_item":
+			fromT, toT, err := parseMuteRange(act, nowLocal, a.cfg.Location)
+			if err != nil {
+				fmt.Printf("[AI] Invalid mute window: %v\n", err)
+				continue
+			}
+			target := strings.ToLower(strings.TrimSpace(act.Target))
+			if target == "task" {
+				for _, tid := range resolveTargetTaskIDs(act, openTasks) {
+					if err := a.store.MuteTask(ctx, phone, tid, fromT, toT); err == nil {
+						receipts = append(receipts, fmt.Sprintf("🔇 _Muted task #%d until %s_", tid, toT.In(a.cfg.Location).Format("02 Jan, 3:04 PM")))
+					}
+				}
+			} else {
+				for _, rid := range resolveTargetReminderIDs(act, activeReminders) {
+					if err := a.store.MuteReminder(ctx, phone, rid, fromT, toT); err == nil {
+						receipts = append(receipts, fmt.Sprintf("🔇 _Muted #%d (%s – %s)_", rid, fromT.In(a.cfg.Location).Format("02 Jan 3:04 PM"), toT.In(a.cfg.Location).Format("02 Jan 3:04 PM")))
+					}
+				}
+			}
+
+		case "unmute_item":
+			if strings.ToLower(strings.TrimSpace(act.Target)) == "task" {
+				for _, tid := range resolveTargetTaskIDs(act, openTasks) {
+					_ = a.store.UnmuteTask(ctx, phone, tid)
+					receipts = append(receipts, fmt.Sprintf("🔔 _Unmuted task #%d_", tid))
+				}
+			} else {
+				for _, rid := range resolveTargetReminderIDs(act, activeReminders) {
+					_ = a.store.UnmuteReminder(ctx, phone, rid)
+					receipts = append(receipts, fmt.Sprintf("🔔 _Unmuted #%d_", rid))
+				}
+			}
+
+		case "mute_all":
+			fromT, toT, err := parseMuteRange(act, nowLocal, a.cfg.Location)
+			if err == nil {
+				if err := a.store.SetGlobalDND(ctx, phone, fromT, toT); err == nil {
+					receipts = append(receipts, fmt.Sprintf("🔕 _Focus DND active (%s – %s)_", fromT.In(a.cfg.Location).Format("02 Jan 3:04 PM"), toT.In(a.cfg.Location).Format("02 Jan 3:04 PM")))
+				}
+			}
+
+		case "unmute_all":
+			if err := a.store.ClearGlobalDND(ctx, phone); err == nil {
+				receipts = append(receipts, "🔔 _Focus DND cleared_")
+			}
+
+		case "snooze_reminder":
+			mins := act.Minutes
+			if mins <= 0 {
+				mins = 15
+			}
+			targetID := resolveTargetReminderID(act, activeReminders)
+			if targetID > 0 {
+				until := nowLocal.Add(time.Duration(mins) * time.Minute)
+				if err := a.store.SnoozeReminder(ctx, phone, targetID, until); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Snoozed #%d until %s_", targetID, until.In(a.cfg.Location).Format("3:04 PM")))
+				}
+			}
+
+		case "cancel_reminder":
+			for _, id := range resolveTargetReminderIDs(act, activeReminders) {
+				if err := a.store.CancelReminder(ctx, phone, id); err == nil {
+					title := reminderTitleByID(id, activeReminders)
+					if title != "" {
+						receipts = append(receipts, fmt.Sprintf("✓ _Removed #%d: %s_", id, title))
+					} else {
+						receipts = append(receipts, fmt.Sprintf("✓ _Removed #%d_", id))
+					}
+				}
+			}
+
+		case "clear_all_reminders":
+			if count, err := a.store.CancelAllReminders(ctx, phone); err == nil && count > 0 {
+				receipts = append(receipts, fmt.Sprintf("✓ _Removed %d reminder(s)_", count))
+			}
+
+		case "dismiss_active_reminders":
+			if acked, err := a.store.AcknowledgeNotifyingReminders(ctx, phone, a.cfg.Location); err == nil && len(acked) > 0 {
+				receipts = append(receipts, fmt.Sprintf("✓ _Cleared %d active reminder(s)_", len(acked)))
+			}
+
+		case "add_task":
+			if strings.TrimSpace(act.Title) != "" {
+				var fromPtr, toPtr *time.Time
+				if strings.TrimSpace(act.ScheduleFrom) != "" {
+					if ft, err := parseFlexibleTime(act.ScheduleFrom, a.cfg.Location); err == nil {
+						fromPtr = &ft
+					}
+				}
+				if strings.TrimSpace(act.ScheduleTo) != "" {
+					if tt, err := parseFlexibleTime(act.ScheduleTo, a.cfg.Location); err == nil {
+						toPtr = &tt
+					}
+				}
+				if id, err := a.store.CreateTask(ctx, phone, act.Title, act.ItemType, act.DueDate, act.Status, act.Recurrence, fromPtr, toPtr); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Task #%d added: %s_", id, strings.TrimSpace(act.Title)))
+				}
+			}
+
+		case "update_task":
+			if act.ID > 0 {
+				if err := a.store.UpdateTask(ctx, phone, act.ID, act.Title, act.DueDate); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Updated task #%d_", act.ID))
+				}
+			}
+
+		case "complete_task":
+			if err := a.store.CompleteTask(ctx, phone, act.ID, act.TitleMatch); err == nil {
+				receipts = append(receipts, "✓ _Task marked complete_")
+			}
+
+		case "delete_task":
+			if act.ID > 0 {
+				if err := a.store.DeleteTask(ctx, phone, act.ID); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Removed task #%d_", act.ID))
+				}
+			}
+
+		case "add_note":
+			if strings.TrimSpace(act.Content) != "" {
+				if id, err := a.store.AddNote(ctx, phone, act.Content); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Note #%d saved_", id))
+				}
+			}
+
+		case "delete_note":
+			if act.ID > 0 {
+				if err := a.store.DeleteNote(ctx, phone, act.ID); err == nil {
+					receipts = append(receipts, fmt.Sprintf("✓ _Removed note #%d_", act.ID))
+				}
+			}
+		}
+	}
+	return receipts
+}
+
+func parseFlexibleTime(raw string, loc *time.Location) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	layouts := []string{
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+	}
+	for _, layout := range layouts {
+		if layout == time.RFC3339 {
+			if t, err := time.Parse(layout, raw); err == nil {
+				return t, nil
+			}
+		} else {
+			if t, err := time.ParseInLocation(layout, raw, loc); err == nil {
+				return t, nil
+			}
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized timestamp: %s", raw)
+}
+
+func (a *AssistantService) findConnectedInstance() *WhatsAppManager {
+	if a.cfg.InstanceName != "" {
+		wm := a.im.GetInstance(a.cfg.InstanceName)
+		if wm != nil && wm.client != nil && wm.client.IsConnected() {
+			return wm
+		}
+		return nil
+	}
+
+	a.im.mu.RLock()
+	defer a.im.mu.RUnlock()
+	for _, wm := range a.im.instances {
+		if wm != nil && wm.client != nil && wm.client.IsConnected() {
+			return wm
+		}
+	}
+	return nil
+}
+
+// RunScheduler checks cached reminder deadlines and daily briefing schedule every 15s
+// without querying Postgres while idle.
+func (a *AssistantService) RunScheduler(ctx context.Context) {
+	// Clean up stale one-time alerts missed while offline before the first tick.
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if expired, err := a.store.ExpireStaleReminders(qCtx, time.Now(), staleReminderCutoff, a.cfg.Location); err == nil && expired > 0 {
+		fmt.Printf("[AI] Expired/fast-forwarded %d stale reminder(s) on startup\n", expired)
+	}
+	cancel()
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	a.schedulerTick(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.schedulerTick(ctx)
+		}
+	}
+}
+
+func (a *AssistantService) schedulerTick(ctx context.Context) {
+	now := time.Now()
+	if a.store.HasDueReminderCached(now) {
+		a.dispatchDueReminders(ctx, now)
+	}
+	a.maybeSendDailyBriefing(ctx, now)
+}
+
+func (a *AssistantService) dispatchDueReminders(ctx context.Context, now time.Time) {
+	wm := a.findConnectedInstance()
+	if wm == nil {
+		return
+	}
+
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	_, _ = a.store.ExpireStaleReminders(qCtx, now, staleReminderCutoff, a.cfg.Location)
+
+	due, err := a.store.GetDueReminders(qCtx, now)
+	if err != nil {
+		fmt.Printf("[AI] Failed to load due reminders: %v\n", err)
+		return
+	}
+
+	for _, r := range due {
+		if a.store.IsGlobalDNDActive(r.SenderPhone, now) || isWithinMuteWindow(r.MutedFrom, r.MutedTo, now) {
+			fmt.Printf("[AI] Suppressed muted reminder #%d (%s)\n", r.ID, r.Title)
+			if err := a.store.finishCycleOrRecurrence(qCtx, r, now.UTC(), a.cfg.Location, false); err != nil {
+				fmt.Printf("[AI] Muted reminder advance failed (id=%d): %v\n", r.ID, err)
+			}
+			continue
+		}
+
+		schedLabel := r.RemindAt.In(a.cfg.Location).Format("3:04 PM")
+		var msg string
+		if r.MaxRepeats <= 1 {
+			msg = fmt.Sprintf("⏰ *Reminder* — %s\n%s", schedLabel, r.Title)
+		} else {
+			attempt := r.RepeatCount + 1
+			if attempt >= r.MaxRepeats {
+				msg = fmt.Sprintf("⏰ *Final Reminder* (%d/%d) — %s\n%s", attempt, r.MaxRepeats, schedLabel, r.Title)
+			} else {
+				msg = fmt.Sprintf("⏰ *Reminder* (%d/%d) — %s\n%s\n\n_Reply \"done\" or \"ok\" to stop repeats._", attempt, r.MaxRepeats, schedLabel, r.Title)
+			}
+		}
+
+		if _, err := wm.SendTextMessage(r.SenderPhone, msg); err != nil {
+			fmt.Printf("[AI] Reminder send failed (id=%d): %v\n", r.ID, err)
+			continue
+		}
+		if err := a.store.AdvanceReminderAfterSend(qCtx, r, now, reminderRepeatInterval, a.cfg.Location); err != nil {
+			fmt.Printf("[AI] Reminder update failed (id=%d): %v\n", r.ID, err)
+		}
+	}
+}
+
+func (a *AssistantService) maybeSendDailyBriefing(ctx context.Context, now time.Time) {
+	if len(a.cfg.AllowedPhones) == 0 {
+		return
+	}
+	nowLocal := now.In(a.cfg.Location)
+	todayStr := nowLocal.Format("2006-01-02")
+	if a.store.LastBriefingDate() == todayStr {
+		return
+	}
+
+	target := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), a.cfg.BriefingHour, a.cfg.BriefingMinute, 0, 0, a.cfg.Location)
+	if nowLocal.Before(target) {
+		return
+	}
+
+	// Avoid sending a stale "Good morning" briefing if the server first boots hours after briefing time.
+	if nowLocal.Sub(target) > 2*time.Hour {
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = a.store.SetLastBriefingDate(qCtx, todayStr)
+		cancel()
+		return
+	}
+
+	wm := a.findConnectedInstance()
+	if wm == nil {
+		return
+	}
+
+	primaryPhone := a.cfg.AllowedPhones[0]
+	if a.store.IsGlobalDNDActive(primaryPhone, now) {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	reminders, _ := a.store.ListActiveReminders(qCtx, primaryPhone)
+	tasks, _ := a.store.ListOpenTasks(qCtx, primaryPhone)
+	notes, _ := a.store.ListRecentNotes(qCtx, primaryPhone, 5)
+
+	msg := formatDailyBriefing(nowLocal, reminders, tasks, notes, a.cfg.Location)
+	if _, err := wm.SendTextMessage(primaryPhone, msg); err != nil {
+		fmt.Printf("[AI] Daily briefing send failed: %v\n", err)
+		return
+	}
+	_ = a.store.SetLastBriefingDate(qCtx, todayStr)
+}
+
+var (
+	reFastDelete = regexp.MustCompile(`^(?:delete|remove|cancel)\s+(?:task\s+|reminder\s+|note\s+|item\s+)?#?(\d+)$`)
+	reFastDone   = regexp.MustCompile(`^(?:done|complete|completed|finish|finished)\s+(?:task\s+|reminder\s+|item\s+)?#?(\d+)$`)
+	reFastSnooze = regexp.MustCompile(`^snooze\s+(?:reminder\s+)?#?(\d+)(?:\s+(?:for\s+)?(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?)?$`)
+	reFastMute   = regexp.MustCompile(`^mute\s+(?:task\s+|reminder\s+|item\s+)?#?(\d+)\s+(?:for\s+)?(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$`)
+	reFastUnmute = regexp.MustCompile(`^unmute\s+(?:task\s+|reminder\s+|item\s+)?#?(\d+)$`)
+	reFastDND    = regexp.MustCompile(`^(?:mute\s+all|dnd|do\s+not\s+disturb)\s+(?:for\s+)?(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$`)
+)
+
+func parseUnitMinutes(n int, unit string) int {
+	if strings.HasPrefix(strings.ToLower(unit), "h") {
+		return n * 60
+	}
+	return n
+}
+
+// tryZeroCostNaturalAction executes unambiguous casual greetings, list queries, searches,
+// and direct #ID actions in plain English without consuming any AI API quota.
+func (a *AssistantService) tryZeroCostNaturalAction(ctx context.Context, phone, text string, nowLocal time.Time) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	lower := strings.TrimSpace(strings.ToLower(trimmed))
+	cleaned := strings.Trim(lower, ".!?,👍🙏😊🔥✨ ")
+	collapsed := collapseTrailingRepeats(cleaned)
+
+	switch collapsed {
+	case "hi", "hey", "hello":
+		return "Hey! What's on your plate?", true
+	case "good morning":
+		reminders, _ := a.store.ListActiveReminders(ctx, phone)
+		tasks, _ := a.store.ListOpenTasks(ctx, phone)
+		notes, _ := a.store.ListRecentNotes(ctx, phone, 5)
+		return formatDailyBriefing(nowLocal, reminders, tasks, notes, a.cfg.Location), true
+	case "good afternoon", "good evening":
+		return "Hey! How can I help?", true
+	case "good night":
+		return "Good night! Everything is tracked for tomorrow.", true
+	case "thanks", "thank you", "thx", "ty":
+		return "Anytime.", true
+	case "superb", "awesome", "great", "nice", "cool", "perfect", "amazing":
+		return "Glad to hear it!", true
+	case "ok", "okay", "done", "got it", "noted":
+		return "Noted.", true
+	}
+
+	if cleaned == "unmute all" || cleaned == "dnd off" || cleaned == "turn off dnd" || cleaned == "clear dnd" {
+		_ = a.store.ClearGlobalDND(ctx, phone)
+		return "🔔 Focus DND cleared.", true
+	}
+
+	if strings.HasPrefix(lower, "find ") || strings.HasPrefix(lower, "search ") {
+		q := strings.TrimSpace(trimmed[strings.IndexByte(trimmed, ' ')+1:])
+		if q != "" && len(q) <= 50 {
+			mr, mt, mn, err := a.store.SearchItems(ctx, phone, q)
+			if err == nil {
+				if len(mr) == 0 && len(mt) == 0 && len(mn) == 0 {
+					return fmt.Sprintf("No active items matching *%s*.", q), true
+				}
+				return formatScheduleSummary(nowLocal, mr, mt, mn, a.cfg.Location, true), true
+			}
+		}
+	}
+
+	if m := reFastDelete.FindStringSubmatch(cleaned); len(m) == 2 {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		if id > 0 {
+			if strings.Contains(cleaned, "note") {
+				if err := a.store.DeleteNote(ctx, phone, id); err == nil {
+					return fmt.Sprintf("✓ Deleted note #%d.", id), true
+				}
+			}
+			if strings.Contains(cleaned, "task") {
+				if err := a.store.DeleteTask(ctx, phone, id); err == nil {
+					return fmt.Sprintf("✓ Deleted task #%d.", id), true
+				}
+			}
+			if err := a.store.DeleteReminder(ctx, phone, id); err == nil {
+				return fmt.Sprintf("✓ Removed #%d.", id), true
+			}
+			if err := a.store.DeleteTask(ctx, phone, id); err == nil {
+				return fmt.Sprintf("✓ Deleted task #%d.", id), true
+			}
+			return fmt.Sprintf("Item #%d not found.", id), true
+		}
+	}
+
+	if m := reFastDone.FindStringSubmatch(cleaned); len(m) == 2 {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		if id > 0 {
+			if strings.Contains(cleaned, "task") {
+				if err := a.store.CompleteTask(ctx, phone, id, ""); err == nil {
+					return fmt.Sprintf("✓ Marked task #%d done.", id), true
+				}
+			}
+			if err := a.store.CompleteReminder(ctx, phone, id, a.cfg.Location); err == nil {
+				return fmt.Sprintf("✓ Marked #%d done.", id), true
+			}
+			if err := a.store.CompleteTask(ctx, phone, id, ""); err == nil {
+				return fmt.Sprintf("✓ Marked task #%d done.", id), true
+			}
+			return fmt.Sprintf("Item #%d not found.", id), true
+		}
+	}
+
+	if m := reFastSnooze.FindStringSubmatch(cleaned); len(m) >= 2 {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		mins := 15
+		if len(m) >= 3 && m[2] != "" {
+			if v, err := strconv.Atoi(m[2]); err == nil && v > 0 {
+				mins = parseUnitMinutes(v, m[3])
+			}
+		}
+		if id > 0 && mins > 0 {
+			until := nowLocal.Add(time.Duration(mins) * time.Minute)
+			if err := a.store.SnoozeReminder(ctx, phone, id, until); err != nil {
+				return fmt.Sprintf("Reminder #%d not found.", id), true
+			}
+			return fmt.Sprintf("✓ Snoozed #%d until *%s*.", id, until.Format("3:04 PM")), true
+		}
+	}
+
+	if m := reFastMute.FindStringSubmatch(cleaned); len(m) == 4 {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		v, _ := strconv.Atoi(m[2])
+		mins := parseUnitMinutes(v, m[3])
+		if id > 0 && mins > 0 {
+			until := nowLocal.Add(time.Duration(mins) * time.Minute)
+			if strings.Contains(cleaned, "task") {
+				if err := a.store.MuteTask(ctx, phone, id, nowLocal, until); err == nil {
+					return fmt.Sprintf("🔇 Muted task #%d until *%s*.", id, until.Format("02 Jan, 3:04 PM")), true
+				}
+			}
+			if err := a.store.MuteReminder(ctx, phone, id, nowLocal, until); err == nil {
+				return fmt.Sprintf("🔇 Muted #%d until *%s*.", id, until.Format("02 Jan, 3:04 PM")), true
+			}
+			if err := a.store.MuteTask(ctx, phone, id, nowLocal, until); err == nil {
+				return fmt.Sprintf("🔇 Muted task #%d until *%s*.", id, until.Format("02 Jan, 3:04 PM")), true
+			}
+			return fmt.Sprintf("Item #%d not found.", id), true
+		}
+	}
+
+	if m := reFastUnmute.FindStringSubmatch(cleaned); len(m) == 2 {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		if id > 0 {
+			_ = a.store.UnmuteReminder(ctx, phone, id)
+			_ = a.store.UnmuteTask(ctx, phone, id)
+			return fmt.Sprintf("🔔 Unmuted #%d.", id), true
+		}
+	}
+
+	if m := reFastDND.FindStringSubmatch(cleaned); len(m) == 3 {
+		v, _ := strconv.Atoi(m[1])
+		mins := parseUnitMinutes(v, m[2])
+		if mins > 0 {
+			until := nowLocal.Add(time.Duration(mins) * time.Minute)
+			if err := a.store.SetGlobalDND(ctx, phone, nowLocal, until); err == nil {
+				return fmt.Sprintf("🔕 Focus DND active until *%s*.", until.Format("02 Jan, 3:04 PM")), true
+			}
+		}
+	}
+
+	return "", false
+}
+
+func isCasualSocialMessage(text string) bool {
+	cleaned := strings.TrimSpace(strings.ToLower(text))
+	cleaned = strings.Trim(cleaned, ".!?,👍🙏😊🔥✨ ")
+	if cleaned == "" || len(cleaned) > 32 {
+		return false
+	}
+	collapsed := collapseTrailingRepeats(cleaned)
+	casualPhrases := map[string]bool{
+		"hi": true, "hey": true, "hello": true, "hii": true,
+		"superb": true, "awesome": true, "great": true, "nice": true,
+		"cool": true, "perfect": true, "good": true, "amazing": true,
+		"thanks": true, "thank you": true, "thx": true, "ty": true,
+		"ok": true, "okay": true, "got it": true, "noted": true,
+		"yes": true, "yep": true, "yup": true, "no": true, "nope": true,
+		"how are you": true, "good morning": true, "good afternoon": true,
+		"good evening": true, "good night": true,
+	}
+	return casualPhrases[cleaned] || casualPhrases[collapsed]
+}
+
+func isScheduleOrListQuery(text string) bool {
+	u := strings.ToLower(strings.TrimSpace(text))
+	if u == "" || len(u) > 80 {
+		return false
+	}
+	mutators := []string{"add ", "create ", "set ", "remind me", "remove ", "cancel ", "delete ", "update ", "change ", "mark ", "finish ", "complete ", "snooze ", "schedule a ", "schedule an "}
+	for _, m := range mutators {
+		if strings.Contains(u, m) {
+			return false
+		}
+	}
+	viewCues := []string{"list", "show", "what is", "what's", "whats", "what are", "get my", "check my", "check ", "view ", "anything ", "my schedule", "today's schedule", "my timetable", "today's timetable", "my reminders", "my tasks", "my notes", "my agenda"}
+	hasCue := false
+	for _, c := range viewCues {
+		if strings.Contains(u, c) {
+			hasCue = true
+			break
+		}
+	}
+	if !hasCue {
+		return false
+	}
+	nouns := []string{"schedule", "timetable", "agenda", "plan", "reminder", "task", "todo", "to-do", "note", "today", "next"}
+	for _, n := range nouns {
+		if strings.Contains(u, n) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatReminderBullet(r Reminder, loc *time.Location, includeDate bool) string {
+	var timeStr string
+	if r.ScheduleFrom != nil {
+		if includeDate {
+			timeStr = r.ScheduleFrom.In(loc).Format("02 Jan, 3:04 PM")
+		} else {
+			timeStr = r.ScheduleFrom.In(loc).Format("3:04 PM")
+		}
+		if r.ScheduleTo != nil {
+			timeStr += "–" + r.ScheduleTo.In(loc).Format("3:04 PM")
+		}
+	} else if includeDate {
+		timeStr = r.RemindAt.In(loc).Format("02 Jan, 3:04 PM")
+	} else {
+		timeStr = r.RemindAt.In(loc).Format("3:04 PM")
+	}
+
+	var tags []string
+	if r.ItemType != "" && r.ItemType != "REMINDER" {
+		tags = append(tags, r.ItemType)
+	}
+	if r.Recurrence != "" && r.Recurrence != "NONE" {
+		tags = append(tags, r.Recurrence)
+	}
+	if r.MutedTo != nil && r.MutedTo.After(time.Now()) {
+		tags = append(tags, "Muted until "+r.MutedTo.In(loc).Format("02 Jan 3:04 PM"))
+	}
+	tagText := ""
+	if len(tags) > 0 {
+		tagText = " _[" + strings.Join(tags, " • ") + "]_"
+	}
+	return fmt.Sprintf("• #%d %s — %s%s\n", r.ID, timeStr, r.Title, tagText)
+}
+
+func formatTaskBullet(t Task, loc *time.Location, showDue bool) string {
+	var tags []string
+	if t.Status == "IN_PROGRESS" {
+		tags = append(tags, "In Progress")
+	}
+	if t.Recurrence != "" && t.Recurrence != "NONE" {
+		tags = append(tags, t.Recurrence)
+	}
+	if showDue && t.DueDate != "" {
+		tags = append(tags, "due "+t.DueDate)
+	}
+	if t.MutedTo != nil && t.MutedTo.After(time.Now()) {
+		tags = append(tags, "Muted until "+t.MutedTo.In(loc).Format("02 Jan 3:04 PM"))
+	}
+	tagText := ""
+	if len(tags) > 0 {
+		tagText = " _(" + strings.Join(tags, ", ") + ")_"
+	}
+	return fmt.Sprintf("• #%d %s%s\n", t.ID, t.Title, tagText)
+}
+
+func formatScheduleSections(nowLocal time.Time, reminders []Reminder, tasks []Task, notes []Note, loc *time.Location, includeUpcoming bool) (string, bool) {
+	todayDate := nowLocal.Format("2006-01-02")
+	var todayReminders, upcomingReminders []Reminder
+	for _, r := range reminders {
+		refTime := r.RemindAt
+		if r.ScheduleFrom != nil {
+			refTime = *r.ScheduleFrom
+		}
+		if refTime.In(loc).Format("2006-01-02") == todayDate {
+			todayReminders = append(todayReminders, r)
+		} else if includeUpcoming {
+			upcomingReminders = append(upcomingReminders, r)
+		}
+	}
+
+	if len(todayReminders) == 0 && len(upcomingReminders) == 0 && len(tasks) == 0 && len(notes) == 0 {
+		return "", true
+	}
+
+	var b strings.Builder
+	if len(todayReminders) > 0 {
+		b.WriteString("\n*Today's Schedule & Reminders:*\n")
+		for _, r := range todayReminders {
+			b.WriteString(formatReminderBullet(r, loc, false))
+		}
+	}
+	if len(upcomingReminders) > 0 {
+		b.WriteString("\n*Upcoming Schedule & Reminders:*\n")
+		for _, r := range upcomingReminders {
+			b.WriteString(formatReminderBullet(r, loc, true))
+		}
+	}
+	if len(tasks) > 0 {
+		var priorityTasks, otherTasks []Task
+		for _, t := range tasks {
+			if t.DueDate != "" && t.DueDate <= todayDate {
+				priorityTasks = append(priorityTasks, t)
+			} else {
+				otherTasks = append(otherTasks, t)
+			}
+		}
+		if len(priorityTasks) > 0 {
+			b.WriteString("\n*Priority Tasks (Today):*\n")
+			for _, t := range priorityTasks {
+				b.WriteString(formatTaskBullet(t, loc, false))
+			}
+		}
+		if len(otherTasks) > 0 {
+			b.WriteString("\n*Open Tasks:*\n")
+			for _, t := range otherTasks {
+				b.WriteString(formatTaskBullet(t, loc, true))
+			}
+		}
+	}
+	if len(notes) > 0 {
+		b.WriteString("\n*Recent Notes:*\n")
+		for _, n := range notes {
+			fmt.Fprintf(&b, "• #%d %s\n", n.ID, n.Content)
+		}
+	}
+	return strings.TrimSpace(b.String()), false
+}
+
+func formatDailyBriefing(nowLocal time.Time, reminders []Reminder, tasks []Task, notes []Note, loc *time.Location) string {
+	body, empty := formatScheduleSections(nowLocal, reminders, tasks, notes, loc, false)
+	if empty {
+		return fmt.Sprintf("☀️ *Good Morning (%s)*\nAll clear today — no open tasks or scheduled reminders.", nowLocal.Format("Mon, 02 Jan"))
+	}
+	return fmt.Sprintf("☀️ *Daily Briefing — %s*\n\n%s", nowLocal.Format("Mon, 02 Jan"), body)
+}
+
+func formatScheduleSummary(nowLocal time.Time, reminders []Reminder, tasks []Task, notes []Note, loc *time.Location, includeUpcoming bool) string {
+	body, empty := formatScheduleSections(nowLocal, reminders, tasks, notes, loc, includeUpcoming)
+	if empty {
+		if !includeUpcoming {
+			return fmt.Sprintf("📅 *Schedule — %s*\nAll clear today — no reminders or open tasks.", nowLocal.Format("Mon, 02 Jan"))
+		}
+		return fmt.Sprintf("📅 *Schedule — %s*\nAll clear — no active reminders, open tasks, or notes.", nowLocal.Format("Mon, 02 Jan"))
+	}
+	return fmt.Sprintf("📅 *Schedule — %s*\n\n%s", nowLocal.Format("Mon, 02 Jan"), body)
+}

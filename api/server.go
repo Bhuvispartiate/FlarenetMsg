@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
+	_ "modernc.org/sqlite"
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
@@ -53,40 +54,82 @@ type InstanceManager struct {
 	mu        sync.RWMutex
 	db        *sql.DB
 	container *sqlstore.Container
+	assistant *AssistantService
+	isSQLite  bool
+}
+
+func resolveDatabaseConfig(dbURL string) (driver string, dsn string, isSQLite bool) {
+	trimmed := strings.TrimSpace(dbURL)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		return "postgres", trimmed, false
+	}
+
+	path := trimmed
+	if strings.HasPrefix(lower, "sqlite://") {
+		path = trimmed[len("sqlite://"):]
+	}
+	if !strings.HasPrefix(strings.ToLower(path), "file:") {
+		path = "file:" + path
+	}
+	if !strings.Contains(path, "_pragma=") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	}
+	return "sqlite", path, true
 }
 
 func NewInstanceManager(dbURL string) (*InstanceManager, error) {
-	db, err := sql.Open("postgres", dbURL)
+	driver, dsn, isSQLite := resolveDatabaseConfig(dbURL)
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+	if isSQLite {
+		db.SetMaxOpenConns(1)
+		_, _ = db.Exec(`PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`)
+	} else {
+		db.SetMaxOpenConns(5)
+		db.SetMaxIdleConns(2)
+		db.SetConnMaxIdleTime(2 * time.Minute)
 	}
 
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS wa_instances (
 		name VARCHAR(255) PRIMARY KEY,
 		jid VARCHAR(255) NOT NULL,
+		api_key VARCHAR(255),
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	)`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create instances table: %w", err)
 	}
-	_, _ = db.Exec(`ALTER TABLE wa_instances ADD COLUMN IF NOT EXISTS api_key VARCHAR(255)`)
+	if !isSQLite {
+		_, _ = db.Exec(`ALTER TABLE wa_instances ADD COLUMN IF NOT EXISTS api_key VARCHAR(255)`)
+	}
 
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS wa_message_logs (
-		id SERIAL PRIMARY KEY,
+	logPK := "SERIAL PRIMARY KEY"
+	if isSQLite {
+		logPK = "INTEGER PRIMARY KEY AUTOINCREMENT"
+	}
+	_, err = db.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS wa_message_logs (
+		id %s,
 		instance_name VARCHAR(255),
 		recipient VARCHAR(255),
 		message TEXT,
 		status VARCHAR(50),
 		message_id VARCHAR(255),
 		timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-	)`)
+	)`, logPK))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create logs table: %w", err)
 	}
 
 	dbLog := waLog.Stdout("WhatsApp-Store", "WARN", true)
-	container, err := sqlstore.New(context.Background(), "postgres", dbURL, dbLog)
-	if err != nil {
+	container := sqlstore.NewWithDB(db, driver, dbLog)
+	if err := container.Upgrade(context.Background()); err != nil {
 		return nil, fmt.Errorf("failed to create whatsmeow store: %w", err)
 	}
 
@@ -103,24 +146,39 @@ func NewInstanceManager(dbURL string) (*InstanceManager, error) {
 		instances: make(map[string]*WhatsAppManager),
 		db:        db,
 		container: container,
+		isSQLite:  isSQLite,
 	}, nil
 }
 
 func (im *InstanceManager) LoadInstances() error {
+	type savedInstance struct {
+		name   string
+		jid    string
+		apiKey string
+	}
+
 	rows, err := im.db.Query("SELECT name, jid, api_key FROM wa_instances")
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 
+	var saved []savedInstance
 	for rows.Next() {
 		var name, jid string
 		var apiKey sql.NullString
 		if err := rows.Scan(&name, &jid, &apiKey); err != nil {
 			continue
 		}
+		saved = append(saved, savedInstance{name: name, jid: jid, apiKey: apiKey.String})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
 
-		parsedJID, err := types.ParseJID(jid)
+	for _, item := range saved {
+		parsedJID, err := types.ParseJID(item.jid)
 		if err != nil {
 			continue
 		}
@@ -131,30 +189,26 @@ func (im *InstanceManager) LoadInstances() error {
 		}
 
 		wm := &WhatsAppManager{
-			instanceName: name,
+			instanceName: item.name,
 			status:       "DISCONNECTED",
 			startTime:    time.Now(),
 			im:           im,
-			apiKey:       apiKey.String,
+			apiKey:       item.apiKey,
 		}
 
-		clientLog := waLog.Stdout("WhatsApp-Client-"+name, "WARN", true)
+		clientLog := waLog.Stdout("WhatsApp-Client-"+item.name, "WARN", true)
 		client := whatsmeow.NewClient(device, clientLog)
 		client.AddEventHandler(wm.eventHandler)
 		wm.client = client
 		wm.connectedJID = parsedJID.String()
 
 		im.mu.Lock()
-		im.instances[name] = wm
+		im.instances[item.name] = wm
 		im.mu.Unlock()
 
 		go wm.Start(false)
 	}
-	
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	
+
 	return nil
 }
 
@@ -377,6 +431,11 @@ func (wm *WhatsAppManager) eventHandler(evt interface{}) {
 		_, _ = wm.im.db.Exec("DELETE FROM wa_instances WHERE name = $1", wm.instanceName)
 		fmt.Printf("[WA] Instance '%s' Logged Out: %v\n", wm.instanceName, v.Reason)
 
+	case *events.Message:
+		if wm.im != nil && wm.im.assistant != nil {
+			go wm.im.assistant.HandleIncomingMessage(wm, v)
+		}
+
 	case *events.Disconnected:
 		if wm.client != nil && wm.client.Store.ID != nil {
 			go func() {
@@ -419,11 +478,7 @@ func (wm *WhatsAppManager) SendTextMessage(phone string, message string) (string
 		}
 	}
 
-	cleanPhone := regexp.MustCompile("[^0-9]").ReplaceAllString(phone, "")
-	cleanPhone = strings.TrimPrefix(cleanPhone, "0")
-	if len(cleanPhone) == 10 {
-		cleanPhone = "91" + cleanPhone
-	}
+	cleanPhone := normalizePhone(phone)
 
 	recipientJID := types.NewJID(cleanPhone, types.DefaultUserServer)
 
@@ -440,6 +495,17 @@ func (wm *WhatsAppManager) SendTextMessage(phone string, message string) (string
 		wm.instanceName, cleanPhone, message, "SENT", resp.ID)
 
 	return resp.ID, nil
+}
+
+var nonDigitRegexp = regexp.MustCompile("[^0-9]")
+
+func normalizePhone(phone string) string {
+	clean := nonDigitRegexp.ReplaceAllString(phone, "")
+	clean = strings.TrimPrefix(clean, "0")
+	if len(clean) == 10 {
+		clean = "91" + clean
+	}
+	return clean
 }
 
 // ==========================================
@@ -490,8 +556,88 @@ func AuthMiddleware(globalKey string, im *InstanceManager) gin.HandlerFunc {
 	}
 }
 
+func buildHealthHandler(startTime time.Time, im *InstanceManager, assistant *AssistantService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		dbDriver := "postgres"
+		if im.isSQLite {
+			dbDriver = "sqlite"
+		}
+
+		im.mu.RLock()
+		totalInst := len(im.instances)
+		connectedInst := 0
+		waInstances := make([]gin.H, 0, totalInst)
+		for name, wm := range im.instances {
+			wm.mu.RLock()
+			st := wm.status
+			loggedIn := wm.connectedJID != ""
+			wm.mu.RUnlock()
+			isConn := st == "CONNECTED"
+			if isConn {
+				connectedInst++
+			}
+			waInstances = append(waInstances, gin.H{
+				"name":      name,
+				"status":    st,
+				"connected": isConn,
+				"logged_in": loggedIn,
+			})
+		}
+		im.mu.RUnlock()
+
+		aiInfo := gin.H{
+			"configured":     false,
+			"provider_order": []string{},
+			"gemini_keys":    0,
+		}
+		if assistant != nil && assistant.ai != nil {
+			aiInfo = gin.H{
+				"configured":     assistant.ai.IsConfigured(),
+				"provider_order": assistant.ai.providerOrder(),
+				"gemini_keys":    assistant.ai.GeminiKeyCount(),
+				"gemini_model":   assistant.ai.geminiModel,
+			}
+		}
+
+		payload := gin.H{
+			"status":    "ok",
+			"uptime":    time.Since(startTime).Truncate(time.Second).String(),
+			"timestamp": time.Now().UTC().Format(time.RFC3339),
+			"db_driver": dbDriver,
+			"ai":        aiInfo,
+			"whatsapp": gin.H{
+				"total_instances":     totalInst,
+				"connected_instances": connectedInst,
+				"instances":           waInstances,
+			},
+		}
+
+		if c.Query("db") == "1" || c.Query("deep") == "1" {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+			err := im.db.PingContext(ctx)
+			cancel()
+			if err != nil {
+				payload["status"] = "degraded"
+				payload["db_ok"] = false
+				payload["db_error"] = err.Error()
+				c.JSON(http.StatusServiceUnavailable, payload)
+				return
+			}
+			payload["db_ok"] = true
+		}
+
+		if c.Request.Method == http.MethodHead {
+			c.Status(http.StatusOK)
+			return
+		}
+		c.JSON(http.StatusOK, payload)
+	}
+}
+
 func main() {
+	serverStartTime := time.Now()
 	_ = godotenv.Load(".env")
+	_ = godotenv.Load("../.env")
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -505,8 +651,8 @@ func main() {
 
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		fmt.Println("[FATAL] DATABASE_URL is required")
-		os.Exit(1)
+		dbURL = "sqlite://./flarenet.db"
+		fmt.Println("[INFO] DATABASE_URL not set, defaulting to local SQLite (./flarenet.db)")
 	}
 
 	im, err := NewInstanceManager(dbURL)
@@ -518,6 +664,18 @@ func main() {
 	if err := im.LoadInstances(); err != nil {
 		fmt.Printf("[WARN] Failed to load existing instances: %v\n", err)
 	}
+
+	assistantStore, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		fmt.Printf("[FATAL] Failed to initialize Assistant Store: %v\n", err)
+		os.Exit(1)
+	}
+	assistant := NewAssistantService(im, assistantStore, LoadAssistantConfigFromEnv())
+	im.assistant = assistant
+
+	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
+	defer cancelScheduler()
+	go assistant.RunScheduler(schedulerCtx)
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.Default()
@@ -537,9 +695,9 @@ func main() {
 		c.Next()
 	})
 
-	r.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	})
+	healthHandler := buildHealthHandler(serverStartTime, im, assistant)
+	r.GET("/health", healthHandler)
+	r.HEAD("/health", healthHandler)
 
 	baseAPI := r.Group("/api/v1")
 	
@@ -743,6 +901,7 @@ func main() {
 	<-quit
 
 	fmt.Println("[SHUTDOWN] Shutting down gracefully...")
+	cancelScheduler()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
