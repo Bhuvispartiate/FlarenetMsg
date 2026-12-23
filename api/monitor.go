@@ -536,6 +536,39 @@ func extractInboxPayload(msg *waProto.Message) (msgType string, body string, ok 
 	return "", "", false
 }
 
+func (m *MonitorService) isOwnInstanceOrEcho(senderPhone, body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if strings.HasPrefix(trimmed, "🔔") && strings.Contains(trimmed, "Alert (") {
+		return true
+	}
+	if senderPhone == "" || m == nil || m.im == nil {
+		return false
+	}
+	normSender := normalizePhone(senderPhone)
+	if normSender == "" {
+		return false
+	}
+	m.im.mu.RLock()
+	defer m.im.mu.RUnlock()
+	for _, wm := range m.im.instances {
+		if wm == nil {
+			continue
+		}
+		wm.mu.RLock()
+		jidStr := wm.connectedJID
+		wm.mu.RUnlock()
+		if jidStr == "" {
+			continue
+		}
+		if parsed, err := types.ParseJID(jidStr); err == nil && parsed.User != "" {
+			if normalizePhone(parsed.User) == normSender {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // HandleReadOnlyMessage ingests real-time messages from a read-only Main Account (e.g. "Bhuvi"),
 // stores them in Neon Postgres, broadcasts them to live MCP/SSE subscribers, and forwards
 // matching instant alerts or auto-reminders exclusively via the WingMan account.
@@ -557,6 +590,11 @@ func (m *MonitorService) HandleReadOnlyMessage(wm *WhatsAppManager, evt *events.
 		senderPhone = m.assistant.resolveSenderPhone(wm, evt.Info)
 	} else if evt.Info.Sender.Server == types.DefaultUserServer {
 		senderPhone = normalizePhone(evt.Info.Sender.User)
+	}
+
+	// Never ingest or alert on messages sent by WingMan (or any other local instance) to break alert loops.
+	if m.isOwnInstanceOrEcho(senderPhone, body) {
+		return
 	}
 
 	ts := evt.Info.Timestamp
@@ -662,6 +700,9 @@ func (m *MonitorService) matchAlertTrigger(ctx context.Context, msg InboxMessage
 }
 
 func (m *MonitorService) evaluateAndAlert(ctx context.Context, msg InboxMessage) {
+	if m.isOwnInstanceOrEcho(msg.SenderPhone, msg.Body) {
+		return
+	}
 	matched, reason, remindMins := m.matchAlertTrigger(ctx, msg)
 	if !matched {
 		return

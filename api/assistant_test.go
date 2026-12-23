@@ -1353,3 +1353,38 @@ func TestCustomMultiModelRoundRobinAndGeminiFallback(t *testing.T) {
 		t.Fatalf("expected Gemini fallback when NVIDIA fails, got resp=%#v gemHit=%v err=%v", r3, gemFallbackHit, err)
 	}
 }
+
+func TestMonitorIgnoresOwnWingManAlertsNoLoop(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "noloop_test.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	mStore, err := NewMonitorStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewMonitorStore failed: %v", err)
+	}
+	im.mu.Lock()
+	im.instances["WingMan"] = &WhatsAppManager{
+		instanceName: "WingMan",
+		connectedJID: "917806906137:2@s.whatsapp.net",
+		im:           im,
+	}
+	im.mu.Unlock()
+
+	mon := NewMonitorService(mStore, NewInboxHub(), im, nil)
+	if !mon.isOwnInstanceOrEcho("917806906137", "Got it — payment recorded.") {
+		t.Fatalf("expected WingMan's own connected phone to be ignored so alert loops cannot happen")
+	}
+	if !mon.isOwnInstanceOrEcho("919999999999", "🔔 *Bhuvi Alert (DM)*\nFrom: *917806906137*\npayment") {
+		t.Fatalf("expected alert echo body to be ignored")
+	}
+	if mon.isOwnInstanceOrEcho("919876543210", "Urgent: please send the payment invoice") {
+		t.Fatalf("did not expect real external sender to be ignored")
+	}
+}
