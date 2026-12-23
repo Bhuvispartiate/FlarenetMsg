@@ -38,6 +38,12 @@ services:
         sync: false
       - key: GROQ_MODEL
         value: "llama-3.3-70b-versatile"
+      - key: CUSTOM_AI_URL
+        value: "https://integrate.api.nvidia.com/v1/chat/completions"
+      - key: CUSTOM_AI_KEY
+        sync: false
+      - key: CUSTOM_AI_MODEL
+        value: "nvidia/nemotron-3.5-super-vl-120b-a12b"
       - key: APP_TIMEZONE
         value: "Asia/Kolkata"
       - key: DAILY_BRIEFING_TIME
