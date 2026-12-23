@@ -1293,3 +1293,63 @@ func TestMultiModelAndOpenRouterFallback(t *testing.T) {
 		t.Fatalf("expected OpenRouter failover success (2 attempts), got resp=%#v err=%v attempts=%d", resp2, err, orAttempts)
 	}
 }
+
+func TestCustomMultiModelRoundRobinAndGeminiFallback(t *testing.T) {
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	ctx := context.Background()
+
+	var customModelsHit []string
+	failAllCustom := false
+	customSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		m, _ := req["model"].(string)
+		customModelsHit = append(customModelsHit, m)
+		if failAllCustom {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"down"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"reply\":\"From ` + m + `\",\"actions\":[]}"}}]}`))
+	}))
+	defer customSrv.Close()
+
+	gemFallbackHit := false
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gemFallbackHit = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reply\":\"Gemini fallback worked.\",\"actions\":[]}"}]}}]}`))
+	}))
+	defer gemSrv.Close()
+
+	client := NewAIClient("nvidia", "", "", []string{"gem-k1"}, "gemini-3.5-flash-lite", "", "", loc)
+	client.geminiBaseURL = gemSrv.URL
+	client.SetGeminiFallbackModels(nil)
+	client.ConfigureCustomOpenAI(customSrv.URL, "nvapi-test", "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b")
+
+	order := client.providerOrder()
+	if len(order) != 2 || order[0] != "custom" || order[1] != "gemini" {
+		t.Fatalf("expected [custom gemini] provider order, got %v", order)
+	}
+
+	// Call 1 & Call 2 alternate across the two NVIDIA models in round-robin.
+	r1, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-23 10:20", Timezone: "Asia/Kolkata", UserMessage: "Hi"})
+	if err != nil {
+		t.Fatalf("call 1 failed: %v", err)
+	}
+	r2, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-23 10:20", Timezone: "Asia/Kolkata", UserMessage: "Hi"})
+	if err != nil {
+		t.Fatalf("call 2 failed: %v", err)
+	}
+	if len(customModelsHit) != 2 || customModelsHit[0] == customModelsHit[1] || r1.Reply == r2.Reply {
+		t.Fatalf("expected round-robin across 2 NVIDIA models, hits=%v replies=(%q, %q)", customModelsHit, r1.Reply, r2.Reply)
+	}
+
+	// When both NVIDIA models fail, it falls back cleanly to Gemini.
+	failAllCustom = true
+	r3, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-23 10:20", Timezone: "Asia/Kolkata", UserMessage: "Hi"})
+	if err != nil || !gemFallbackHit || r3.Reply != "Gemini fallback worked." {
+		t.Fatalf("expected Gemini fallback when NVIDIA fails, got resp=%#v gemHit=%v err=%v", r3, gemFallbackHit, err)
+	}
+}

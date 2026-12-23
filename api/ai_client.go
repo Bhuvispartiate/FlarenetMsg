@@ -86,8 +86,10 @@ type AIClient struct {
 	groqModel            string
 	groqBaseURL          string
 	customURL            string
-	customKey            string
-	customModel          string
+	customKeys           []string
+	customRR             uint64
+	customModels         []string
+	customModelRR        uint64
 	loc                  *time.Location
 }
 
@@ -149,7 +151,7 @@ func NewAIClient(provider, ollamaURL, ollamaModel string, geminiKeys []string, g
 }
 
 func (c *AIClient) IsConfigured() bool {
-	return c.ollamaURL != "" || len(c.geminiKeys) > 0 || len(c.openrouterKeys) > 0 || len(c.groqKeys) > 0 || c.customURL != ""
+	return c.ollamaURL != "" || len(c.geminiKeys) > 0 || len(c.openrouterKeys) > 0 || len(c.groqKeys) > 0 || (c.customURL != "" && len(c.customModels) > 0)
 }
 
 func (c *AIClient) GeminiKeyCount() int {
@@ -195,8 +197,8 @@ func (c *AIClient) ConfigureGroqKeys(keys []string) {
 
 func (c *AIClient) ConfigureCustomOpenAI(endpointURL, apiKey, model string) {
 	c.customURL = strings.TrimSpace(endpointURL)
-	c.customKey = strings.TrimSpace(apiKey)
-	c.customModel = strings.TrimSpace(model)
+	c.customKeys = parseAPIKeyList(apiKey)
+	c.customModels = parseAPIKeyList(model)
 }
 
 func (c *AIClient) providerOrder() []string {
@@ -209,7 +211,7 @@ func (c *AIClient) providerOrder() []string {
 		return c.appendFallbacks([]string{"openrouter"})
 	case "groq":
 		return c.appendFallbacks([]string{"groq"})
-	case "custom":
+	case "custom", "nvidia":
 		return c.appendFallbacks([]string{"custom"})
 	default: // auto: prefer Gemini when keys exist, then OpenRouter/Groq/Custom/Ollama
 		var order []string
@@ -251,7 +253,7 @@ func (c *AIClient) hasProvider(p string) bool {
 	case "groq":
 		return len(c.groqKeys) > 0
 	case "custom":
-		return c.customURL != "" && c.customModel != ""
+		return c.customURL != "" && len(c.customModels) > 0
 	default:
 		return false
 	}
@@ -281,9 +283,7 @@ func (c *AIClient) Analyze(ctx context.Context, payload AIContextPayload) (*AIAc
 		case "groq":
 			resp, err = c.callGroqRoundRobin(ctx, systemPrompt, userPrompt)
 		case "custom":
-			resp, err = retryWithBackoff(ctx, []time.Duration{1 * time.Second}, func() (*AIActionResponse, error) {
-				return c.callOpenAICompat(ctx, c.customURL, c.customKey, c.customModel, nil, systemPrompt, userPrompt, true)
-			})
+			resp, err = c.callCustomRoundRobin(ctx, systemPrompt, userPrompt)
 		}
 		if err == nil {
 			return resp, nil
@@ -624,6 +624,64 @@ func (c *AIClient) callOpenRouterRoundRobin(ctx context.Context, systemPrompt, u
 	return nil, lastErr
 }
 
+func (c *AIClient) callCustomRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
+	nm := len(c.customModels)
+	if nm == 0 || c.customURL == "" {
+		return nil, errors.New("no custom AI URL/models configured")
+	}
+
+	keys := c.customKeys
+	if len(keys) == 0 {
+		keys = []string{""}
+	}
+	nk := len(keys)
+	now := time.Now()
+	startModel := int((atomic.AddUint64(&c.customModelRR, 1) - 1) % uint64(nm))
+	startKey := int((atomic.AddUint64(&c.customRR, 1) - 1) % uint64(nk))
+
+	var lastErr error
+	attempted := 0
+	for mi := 0; mi < nm; mi++ {
+		model := c.customModels[(startModel+mi)%nm]
+		if c.isKeyCooledDown("custom", model, now) {
+			continue
+		}
+		attempted++
+		for ki := 0; ki < nk; ki++ {
+			key := keys[(startKey+ki)%nk]
+			callCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+			resp, err := c.callOpenAICompat(callCtx, c.customURL, key, model, nil, systemPrompt, userPrompt, true)
+			cancel()
+			if err == nil {
+				return resp, nil
+			}
+			lastErr = err
+			errStr := err.Error()
+			if errors.Is(err, context.DeadlineExceeded) || strings.Contains(errStr, "HTTP 503") || strings.Contains(errStr, "HTTP 404") || strings.Contains(errStr, "HTTP 429") {
+				c.cooldownKey("custom", model, 5*time.Minute)
+			}
+			fmt.Printf("[AI] Custom model %s failed (%v), rotating...\n", model, err)
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, lastErr
+			}
+		}
+	}
+
+	// If all custom models were cooled down, probe the next model once anyway.
+	if attempted == 0 {
+		model := c.customModels[startModel]
+		key := keys[startKey]
+		callCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		resp, err := c.callOpenAICompat(callCtx, c.customURL, key, model, nil, systemPrompt, userPrompt, true)
+		cancel()
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 func (c *AIClient) callGroqRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (*AIActionResponse, error) {
 	n := len(c.groqKeys)
 	if n == 0 {
@@ -648,7 +706,7 @@ func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, mo
 	reqBody := map[string]interface{}{
 		"model":       model,
 		"temperature": 0.35,
-		"max_tokens":  2048,
+		"max_tokens":  3072,
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userPrompt},

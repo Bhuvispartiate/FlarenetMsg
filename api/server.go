@@ -723,7 +723,8 @@ func buildHealthHandler(startTime time.Time, im *InstanceManager, assistant *Ass
 				"gemini_fallbacks":       assistant.ai.geminiFallbackModels,
 				"openrouter_keys":        len(assistant.ai.openrouterKeys),
 				"groq_keys":              len(assistant.ai.groqKeys),
-				"custom_ai":              assistant.ai.customURL != "",
+				"custom_ai":              assistant.ai.customURL != "" && len(assistant.ai.customModels) > 0,
+				"custom_models":          assistant.ai.customModels,
 			}
 		}
 

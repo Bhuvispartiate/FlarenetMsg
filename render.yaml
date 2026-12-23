@@ -21,7 +21,7 @@ services:
       - key: ASSISTANT_INSTANCE_NAME
         value: "WingMan"
       - key: AI_PROVIDER
-        value: "gemini"
+        value: "nvidia"
       - key: GEMINI_API_KEYS
         sync: false
       - key: GEMINI_MODEL
@@ -43,7 +43,7 @@ services:
       - key: CUSTOM_AI_KEY
         sync: false
       - key: CUSTOM_AI_MODEL
-        value: "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        value: "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b"
       - key: APP_TIMEZONE
         value: "Asia/Kolkata"
       - key: DAILY_BRIEFING_TIME
