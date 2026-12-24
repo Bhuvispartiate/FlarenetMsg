@@ -379,6 +379,8 @@ async def get_vstudy_digest(
 
     await session_manager.ensure_access_token()
 
+    if sec == "health":
+        return session_manager.status()
     if sec == "profile":
         me, si, gh, lc = await asyncio.gather(
             _safe_fetch("/api/auth/me"),

@@ -404,7 +404,7 @@ func NewVStudyService(store *VStudyStore, assistant *AssistantService, loc *time
 		loc:        loc,
 		gatewayURL: strings.TrimRight(strings.TrimSpace(os.Getenv("VSTUDY_GATEWAY_URL")), "/"),
 		apiKey:     strings.TrimSpace(os.Getenv("VSTUDY_API_KEY")),
-		httpClient: &http.Client{Timeout: 5 * time.Second},
+		httpClient: &http.Client{Timeout: 15 * time.Second},
 	}
 }
 

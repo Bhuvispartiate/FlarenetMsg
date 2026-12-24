@@ -1429,6 +1429,22 @@ func main() {
 	})
 
 	vstudyAPI := api.Group("/vstudy")
+	vstudyAPI.GET("/gateway-status", func(c *gin.Context) {
+		gwURL := strings.TrimRight(strings.TrimSpace(os.Getenv("VSTUDY_GATEWAY_URL")), "/")
+		if gwURL == "" {
+			c.JSON(http.StatusOK, gin.H{"success": true, "configured": false})
+			return
+		}
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(gwURL + "/health")
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "configured": true, "gateway_url": gwURL, "error": err.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		var body interface{}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		c.JSON(http.StatusOK, gin.H{"success": resp.StatusCode == 200, "configured": true, "status_code": resp.StatusCode, "health": body})
+	})
 	vstudyAPI.POST("/import-session", func(c *gin.Context) {
 		rawBytes, err := c.GetRawData()
 		if err != nil || len(rawBytes) == 0 {
@@ -1447,6 +1463,9 @@ func main() {
 			return
 		}
 		gwURL := strings.TrimRight(strings.TrimSpace(os.Getenv("VSTUDY_GATEWAY_URL")), "/")
+		gwForwarded := false
+		gwErr := ""
+		gwStatus := 0
 		if gwURL != "" {
 			req, reqErr := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, gwURL+"/auth/import-session", strings.NewReader(string(rawBytes)))
 			if reqErr == nil {
@@ -1454,12 +1473,23 @@ func main() {
 				if apiKey := strings.TrimSpace(os.Getenv("VSTUDY_API_KEY")); apiKey != "" {
 					req.Header.Set("x-api-key", apiKey)
 				}
-				if resp, doErr := (&http.Client{Timeout: 10 * time.Second}).Do(req); doErr == nil {
+				resp, doErr := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+				if doErr != nil {
+					gwErr = doErr.Error()
+				} else {
+					gwStatus = resp.StatusCode
+					gwForwarded = resp.StatusCode == http.StatusOK
 					_ = resp.Body.Close()
 				}
 			}
 		}
-		c.JSON(http.StatusOK, gin.H{"success": true, "message": "VStudy session imported to Neon and cloud gateway"})
+		c.JSON(http.StatusOK, gin.H{
+			"success":           true,
+			"message":           "VStudy session imported to Neon",
+			"gateway_forwarded": gwForwarded,
+			"gateway_status":    gwStatus,
+			"gateway_error":     gwErr,
+		})
 	})
 	vstudyAPI.GET("/sync-state", func(c *gin.Context) {
 		hashes, err := vstudyStore.ListCacheHashes(c.Request.Context())
