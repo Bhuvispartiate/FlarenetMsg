@@ -1429,6 +1429,43 @@ func main() {
 	})
 
 	vstudyAPI := api.Group("/vstudy")
+	vstudyAPI.GET("/sync-state", func(c *gin.Context) {
+		hashes, err := vstudyStore.ListCacheHashes(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		state, err := vstudyStore.GetSyncState(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "hashes": hashes, "state": state})
+	})
+	vstudyAPI.POST("/sync", func(c *gin.Context) {
+		var req VStudyRemoteSyncPayload
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		secCount, evCount, err := vstudyStore.ApplyRemoteSync(c.Request.Context(), req)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if evCount > 0 || len(req.Sections) > 0 {
+			go func() {
+				qCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				_ = vstudySvc.DispatchPendingEvents(qCtx)
+			}()
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success":          true,
+			"sections_updated": secCount,
+			"events_inserted":  evCount,
+		})
+	})
 	vstudyAPI.POST("/notify", func(c *gin.Context) {
 		go func() {
 			qCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

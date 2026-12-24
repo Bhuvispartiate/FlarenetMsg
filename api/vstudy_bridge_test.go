@@ -220,4 +220,25 @@ func TestVStudyStoreAndFastCommands(t *testing.T) {
 	if isErr || !strings.Contains(out, "Assignment 1 - Euclid GCD") || !strings.Contains(out, "72") {
 		t.Fatalf("unexpected MCP query_vstudy output (isErr=%v):\n%s", isErr, out)
 	}
+
+	// Verify HTTPS remote sync payload application
+	secCnt, evCnt, err := vs.ApplyRemoteSync(ctx, VStudyRemoteSyncPayload{
+		Sections: map[string]string{"health": `{"authenticated":true}`},
+		Hashes:   map[string]string{"health": "hash123"},
+		Events: []VStudyEvent{
+			{EventType: "NEW_NOTICE", DedupeKey: "notice:remote-1", Title: "Remote Sync Notice", Body: "Works over 443", Priority: "NORMAL"},
+		},
+		State: map[string]string{"baseline_seeded": "1"},
+	})
+	if err != nil || secCnt != 1 || evCnt != 1 {
+		t.Fatalf("ApplyRemoteSync failed: sec=%d ev=%d err=%v", secCnt, evCnt, err)
+	}
+	hashes, err := vs.ListCacheHashes(ctx)
+	if err != nil || hashes["health"] != "hash123" {
+		t.Fatalf("unexpected ListCacheHashes: %#v err=%v", hashes, err)
+	}
+	st, err := vs.GetSyncState(ctx)
+	if err != nil || st["baseline_seeded"] != "1" {
+		t.Fatalf("unexpected GetSyncState: %#v err=%v", st, err)
+	}
 }

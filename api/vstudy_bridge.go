@@ -114,9 +114,11 @@ func scanFlexTime(isSQLite bool, rowScanner func(dest ...interface{}) error, ext
 	return ts.Time, true, nil
 }
 
-func (s *VStudyStore) UpsertCache(ctx context.Context, section, payload string, syncedAt time.Time) error {
-	sum := sha256.Sum256([]byte(payload))
-	hash := hex.EncodeToString(sum[:])
+func (s *VStudyStore) UpsertCacheWithHash(ctx context.Context, section, payload, hash string, syncedAt time.Time) error {
+	if strings.TrimSpace(hash) == "" {
+		sum := sha256.Sum256([]byte(payload))
+		hash = hex.EncodeToString(sum[:])
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO vstudy_cache (section, payload, content_hash, synced_at)
 		 VALUES ($1, $2, $3, $4)
@@ -125,6 +127,98 @@ func (s *VStudyStore) UpsertCache(ctx context.Context, section, payload string, 
 		strings.ToLower(strings.TrimSpace(section)), payload, hash, syncedAt.UTC(),
 	)
 	return err
+}
+
+func (s *VStudyStore) UpsertCache(ctx context.Context, section, payload string, syncedAt time.Time) error {
+	return s.UpsertCacheWithHash(ctx, section, payload, "", syncedAt)
+}
+
+func (s *VStudyStore) ListCacheHashes(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT section, content_hash FROM vstudy_cache`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var sec, h string
+		if err := rows.Scan(&sec, &h); err == nil {
+			out[sec] = h
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *VStudyStore) GetSyncState(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM vstudy_sync_state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err == nil {
+			out[k] = v
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *VStudyStore) UpsertSyncState(ctx context.Context, k, v string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO vstudy_sync_state (key, value, updated_at)
+		 VALUES ($1, $2, $3)
+		 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+		k, v, time.Now().UTC(),
+	)
+	return err
+}
+
+type VStudyRemoteSyncPayload struct {
+	Sections map[string]string `json:"sections"`
+	Hashes   map[string]string `json:"hashes"`
+	Events   []VStudyEvent     `json:"events"`
+	State    map[string]string `json:"state"`
+}
+
+func (s *VStudyStore) ApplyRemoteSync(ctx context.Context, req VStudyRemoteSyncPayload) (int, int, error) {
+	nowUTC := time.Now().UTC()
+	sectionsUpdated := 0
+	for sec, payload := range req.Sections {
+		if strings.TrimSpace(sec) == "" || strings.TrimSpace(payload) == "" {
+			continue
+		}
+		if err := s.UpsertCacheWithHash(ctx, sec, payload, req.Hashes[sec], nowUTC); err != nil {
+			return sectionsUpdated, 0, err
+		}
+		sectionsUpdated++
+	}
+	eventsInserted := 0
+	for _, ev := range req.Events {
+		if strings.TrimSpace(ev.DedupeKey) == "" || strings.TrimSpace(ev.EventType) == "" {
+			continue
+		}
+		if strings.TrimSpace(ev.Payload) == "" {
+			ev.Payload = "{}"
+		}
+		if strings.TrimSpace(ev.Priority) == "" {
+			ev.Priority = "NORMAL"
+		}
+		id, err := s.InsertEvent(ctx, ev)
+		if err == nil && id > 0 {
+			eventsInserted++
+		}
+	}
+	for k, v := range req.State {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		if err := s.UpsertSyncState(ctx, k, v); err != nil {
+			return sectionsUpdated, eventsInserted, err
+		}
+	}
+	return sectionsUpdated, eventsInserted, nil
 }
 
 func (s *VStudyStore) GetCache(ctx context.Context, section string) (*VStudyCacheEntry, error) {
