@@ -8,29 +8,33 @@ RUN cd api && go mod download
 # Copy all project files
 COPY . .
 
-# Build the binary
+# Build static Go binary
 WORKDIR /app/api
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o server .
 
-# Start fresh runtime container
-FROM alpine:latest
-RUN apk --no-cache add ca-certificates tzdata
+# Start runtime container with Python 3.11 for bundled VStudy Gateway + static Go WingMan server
+FROM python:3.11-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Copy the frontend files and skill playbook to the root
+# Install VStudy Gateway Python dependencies
+COPY vstudy/requirements.txt ./vstudy/requirements.txt
+RUN pip install --no-cache-dir -r ./vstudy/requirements.txt
+
+# Copy frontend assets, skill playbook, and VStudy gateway module
 COPY --from=builder /app/index.html .
 COPY --from=builder /app/style.css .
 COPY --from=builder /app/app.js .
 COPY --from=builder /app/WINGMAN_SKILL.md .
+COPY --from=builder /app/vstudy ./vstudy
+COPY --from=builder /app/start.sh ./start.sh
+RUN chmod +x /app/start.sh && sed -i 's/\r$//' /app/start.sh
 
-# Copy the built binary and env file (if present)
+# Copy the static Go binary
 COPY --from=builder /app/api/server ./api/server
-# We don't strictly need .env copied since we'll use Koyeb Secrets, but just in case:
-# COPY --from=builder /app/api/.env ./api/.env || true
 
-# Set working directory to api so the relative static paths ("../index.html") work properly
-WORKDIR /app/api
+WORKDIR /app
 EXPOSE 8080
 
-CMD ["./server"]
+CMD ["/app/start.sh"]

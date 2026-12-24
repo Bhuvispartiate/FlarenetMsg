@@ -64,3 +64,7 @@ services:
         value: "off"
       - key: MONITOR_ALERT_KEYWORDS
         value: ""
+      - key: VSTUDY_GATEWAY_URL
+        value: "http://127.0.0.1:8787"
+      - key: VSTUDY_SESSION_IN_DB
+        value: "true"

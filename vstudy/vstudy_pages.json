@@ -1,0 +1,1831 @@
+[
+  {
+    "label": "Auth & Session",
+    "category": "Core",
+    "url": "https://vstudy.saveetha.com/",
+    "path": "(auth)",
+    "endpoint_count": 1,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/auth/me",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Dashboard Home & Widgets",
+    "category": "Core",
+    "url": "https://vstudy.saveetha.com/dashboard",
+    "path": "",
+    "endpoint_count": 18,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/course-attendance/my-attendance-summary",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-offering/my-learning-courses",
+        "query_params": [],
+        "source": "curated",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-session-score/course-offerings/{id}/session",
+        "query_params": [],
+        "source": "ClassEndScorePrompt-DxP5PKUB.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/my-evaluations/unseen",
+        "query_params": [],
+        "source": "EvaluationMarkPrompt-kPb-cp8G.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/fees/due-count",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my-block-status",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my/marks-analysis",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my/unseen",
+        "query_params": [],
+        "source": "ResultPublishedPrompt-BUStEFjA.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/detail-update/my-access",
+        "query_params": [],
+        "source": "index.js(bT)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/detail-update/my-verification",
+        "query_params": [],
+        "source": "index.js(bT)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/institution-report",
+        "query_params": [],
+        "source": "institutionReportApi-KXDLdMnz.js",
+        "live_status": 404
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/mood/today",
+        "query_params": [],
+        "source": "MoodCheckInPrompt-CeRjgN4P.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/notifications/unread-count",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/student/verification-status",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/timetable/me",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/ui/users/preferences",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/ui/users/widgets",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Chat & Messaging",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard",
+    "path": "(chat-dock)",
+    "endpoint_count": 5,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/chat/conversations",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/chat/identities/me",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/chat/identities/search",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/chat/messages/starred",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/chat/unread-count",
+        "query_params": [],
+        "source": "curated/index",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Notice Board",
+    "category": "Notice Board",
+    "url": "https://vstudy.saveetha.com/dashboard/notice-board",
+    "path": "notice-board",
+    "endpoint_count": 2,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/notices/can-post",
+        "query_params": [],
+        "source": "noticeApi-BFeMVcXm.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/notices/feed",
+        "query_params": [],
+        "source": "noticeApi-BFeMVcXm.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Apply Part time / Dual Program",
+    "category": "Admissions",
+    "url": "https://vstudy.saveetha.com/dashboard/admission/dual-programs",
+    "path": "admission/dual-programs",
+    "endpoint_count": 2,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/lms/dual-program/applied",
+        "query_params": [],
+        "source": "SupplyProgramRequestPage-DXJmgeRB.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/dual-program/options",
+        "query_params": [],
+        "source": "SupplyProgramRequestPage-DXJmgeRB.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Admission Dashboard",
+    "category": "Admissions",
+    "url": "https://vstudy.saveetha.com/dashboard/admissions",
+    "path": "admissions",
+    "endpoint_count": 26,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/accounts/wallet/{id}",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/admit-card/{id}/pdf",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/assignment/{id}/fee-amount",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/check-otp-verified",
+        "query_params": [
+          "phone"
+        ],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 500
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/documents/checklist/{id}/pdf",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/documents/{id}/status",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/exams/offline/hallticket",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 404
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/interview",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/my-coordinator",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/profile-edit-request/status",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/refunds/requests/my",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/refunds/users/me/refund-eligibility",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/slots",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/wallet",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/auth/me",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/calls/queue/position",
+        "query_params": [],
+        "source": "callApi-OuKQnvaG.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/calls/status/{id}",
+        "query_params": [],
+        "source": "callApi-OuKQnvaG.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/calls/{id}/has-meta",
+        "query_params": [],
+        "source": "callApi-OuKQnvaG.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/digilocker/latest-verification",
+        "query_params": [
+          "flow"
+        ],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/fees/receipt/{id}/{id2}",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/program-transfer/eligibility",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/program-transfer/transfer/my-requests",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/scholarships",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/scholarships/applicable/{id}",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/scholarships/application/my-applications",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/scholarships/{id}",
+        "query_params": [],
+        "source": "AdmissionDashboardRouter-zebgggD1.js",
+        "live_status": null
+      }
+    ]
+  },
+  {
+    "label": "Apply for Transport",
+    "category": "Transport",
+    "url": "https://vstudy.saveetha.com/dashboard/student/transport/apply",
+    "path": "student/transport/apply",
+    "endpoint_count": 8,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/transport-applications/eligible-routes",
+        "query_params": [],
+        "source": "TransportApplicationPage-CkcKVhi_.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/transport-applications/employee/{id}/pass-token",
+        "query_params": [],
+        "source": "TransportApplicationPage-CkcKVhi_.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/transport-applications/my",
+        "query_params": [],
+        "source": "TransportApplicationPage-CkcKVhi_.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/transport-applications/my-bus",
+        "query_params": [],
+        "source": "speechUtils-Y8y6Nac9.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/transport-applications/pass-daily-color",
+        "query_params": [],
+        "source": "TransportApplicationPage-CkcKVhi_.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/transport-applications/{id}/cancellation-quote",
+        "query_params": [],
+        "source": "TransportApplicationPage-CkcKVhi_.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/transport-applications/{id}/pass-token",
+        "query_params": [],
+        "source": "TransportApplicationPage-CkcKVhi_.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/transport/vehicle-locations",
+        "query_params": [],
+        "source": "BusTrackModal-Ce2jNojU.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Apply for Hostel",
+    "category": "Hostel",
+    "url": "https://vstudy.saveetha.com/dashboard/student/hostel/apply",
+    "path": "student/hostel/apply",
+    "endpoint_count": 7,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/hostel-applications/my",
+        "query_params": [],
+        "source": "HostelApplicationPage-BvxUdr9O.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/hostel-settings/eligible",
+        "query_params": [],
+        "source": "HostelApplicationPage-BvxUdr9O.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/hostel-settings/physical-rooms/available",
+        "query_params": [],
+        "source": "HostelApplicationPage-BvxUdr9O.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/hostel-transfer/context",
+        "query_params": [],
+        "source": "HostelApplicationPage-BvxUdr9O.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/hostel-transfer/hostels",
+        "query_params": [],
+        "source": "HostelApplicationPage-BvxUdr9O.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/hostel-transfer/requests/my",
+        "query_params": [],
+        "source": "HostelApplicationPage-BvxUdr9O.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/hostel-transfer/rooms",
+        "query_params": [],
+        "source": "HostelApplicationPage-BvxUdr9O.js",
+        "live_status": 400
+      }
+    ]
+  },
+  {
+    "label": "My Placement",
+    "category": "Placement",
+    "url": "https://vstudy.saveetha.com/dashboard/my-placements",
+    "path": "my-placements",
+    "endpoint_count": 2,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/lms/placement",
+        "query_params": [],
+        "source": "cvDesign-DvzgQ0lM.js",
+        "live_status": 404
+      },
+      {
+        "method": "GET",
+        "path": "/api/student-profile/public/{encodeURIComponentt}",
+        "query_params": [],
+        "source": "codingApi-BMQUo4f_.js",
+        "live_status": null
+      }
+    ]
+  },
+  {
+    "label": "Post Institution Report",
+    "category": "Ranking",
+    "url": "https://vstudy.saveetha.com/dashboard/admin/institution-report/submit",
+    "path": "admin/institution-report/submit",
+    "endpoint_count": 1,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/lms/institution-report",
+        "query_params": [],
+        "source": "institutionReportApi-KXDLdMnz.js",
+        "live_status": 404
+      }
+    ]
+  },
+  {
+    "label": "Course Enrollment",
+    "category": "My Learning",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/course/preference",
+    "path": "lms/course/preference",
+    "endpoint_count": 13,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/academic-cycle/list",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-offering/by-slot",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-offering/supplementary-survey/student/status",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/available-offerings",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/course-faculty-options",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/course-options",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/registrations",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/{id}",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/files/quota",
+        "query_params": [],
+        "source": "index.js(q)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/files/{id}/editor",
+        "query_params": [],
+        "source": "index.js(q)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/institutions/all",
+        "query_params": [],
+        "source": "InstitutionApi-CGiVVGe-.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/late-enrollment/my-access",
+        "query_params": [],
+        "source": "lateEnrollmentApi-4EwlNHVj.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Late Course Enrollment",
+    "category": "My Learning",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/course-enrollment/request",
+    "path": "lms/course-enrollment/request",
+    "endpoint_count": 13,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/academic-cycle/list",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-offering/by-slot",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-offering/supplementary-survey/student/status",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/available-offerings",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/course-faculty-options",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/course-options",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/registrations",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-preferences/{id}",
+        "query_params": [],
+        "source": "SubmitCoursePreference-B-f2_J5z.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/files/quota",
+        "query_params": [],
+        "source": "index.js(q)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/files/{id}/editor",
+        "query_params": [],
+        "source": "index.js(q)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/institutions/all",
+        "query_params": [],
+        "source": "InstitutionApi-CGiVVGe-.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/late-enrollment/my-access",
+        "query_params": [],
+        "source": "lateEnrollmentApi-4EwlNHVj.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "On-Duty (OD)",
+    "category": "My Learning",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/on-duty",
+    "path": "lms/on-duty",
+    "endpoint_count": 4,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/student-od/challenge",
+        "query_params": [],
+        "source": "studentOdApi-DxQM436y.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/student-od/checkin/status",
+        "query_params": [],
+        "source": "studentOdApi-DxQM436y.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/student-od/config",
+        "query_params": [],
+        "source": "studentOdApi-DxQM436y.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/student-od/requests",
+        "query_params": [],
+        "source": "studentOdApi-DxQM436y.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Academic Transcript",
+    "category": "My Learning",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/academic-transcript",
+    "path": "lms/academic-transcript",
+    "endpoint_count": 23,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/course-offering/{offeringId}/exams/{examId}/hall-ticket",
+        "query_params": [],
+        "source": "AcademicTranscript-BDH58bBU.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/fees/my-accounts-block",
+        "query_params": [],
+        "source": "index.js(bB)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/fees/student/{id}",
+        "query_params": [],
+        "source": "index.js(bF)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/arrear-exam/my-courses",
+        "query_params": [],
+        "source": "arrearExamApi-KBMhksZ2.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/compare",
+        "query_params": [],
+        "source": "index.js(bF)",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/leaderboard",
+        "query_params": [],
+        "source": "index.js(bF)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/leaderboard/search",
+        "query_params": [],
+        "source": "index.js(bF)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my",
+        "query_params": [],
+        "source": "index.js(bz)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my-block-status",
+        "query_params": [],
+        "source": "index.js(bB)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my/marks-analysis",
+        "query_params": [],
+        "source": "index.js(bz)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/regulation/{id}",
+        "query_params": [],
+        "source": "index.js(bz)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/student-info",
+        "query_params": [],
+        "source": "index.js(bz)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/detail-update/my-access",
+        "query_params": [],
+        "source": "index.js(bT)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/detail-update/my-verification",
+        "query_params": [],
+        "source": "index.js(bT)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/github",
+        "query_params": [],
+        "source": "StudentPulseView-PA9HwQcO.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/grading",
+        "query_params": [],
+        "source": "gradingApi-U0I_xoYZ.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/leetcode",
+        "query_params": [],
+        "source": "StudentPulseView-PA9HwQcO.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/mimo/eligibility",
+        "query_params": [],
+        "source": "mimoApplicationApi-CFxWdO3W.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/mimo/mine",
+        "query_params": [],
+        "source": "mimoApplicationApi-CFxWdO3W.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/revaluation/my",
+        "query_params": [],
+        "source": "index.js(ed)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/revaluation/requests/{id}",
+        "query_params": [],
+        "source": "index.js(ed)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/stipend",
+        "query_params": [],
+        "source": "StipendDetails-fneUjc16.js",
+        "live_status": 404
+      },
+      {
+        "method": "GET",
+        "path": "/api/sessions/active",
+        "query_params": [],
+        "source": "StudentPulseView-PA9HwQcO.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Credentials",
+    "category": "My Learning",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/my-certificate",
+    "path": "lms/my-certificate",
+    "endpoint_count": 4,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/certificates/mine",
+        "query_params": [],
+        "source": "linkedin-CPaJp9Kn.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/certificates/verify/{slug}",
+        "query_params": [],
+        "source": "linkedin-CPaJp9Kn.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/bonafide",
+        "query_params": [],
+        "source": "MyCertificatePage-CyRrWktL.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my",
+        "query_params": [],
+        "source": "MyCertificatePage-CyRrWktL.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Academic Wallet",
+    "category": "My Learning",
+    "url": "https://vstudy.saveetha.com/dashboard/academic-wallet",
+    "path": "academic-wallet",
+    "endpoint_count": 2,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/lms/academic-wallet",
+        "query_params": [],
+        "source": "academicWalletApi-Lleh2Js8.js",
+        "live_status": 404
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/institution-report",
+        "query_params": [],
+        "source": "institutionReportApi-KXDLdMnz.js",
+        "live_status": 404
+      }
+    ]
+  },
+  {
+    "label": "Student Profile",
+    "category": "My Learning",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/student-progress",
+    "path": "lms/student-progress",
+    "endpoint_count": 19,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/fees/my-accounts-block",
+        "query_params": [],
+        "source": "index.js(bB)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/fees/student/{id}",
+        "query_params": [],
+        "source": "index.js(bF)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/compare",
+        "query_params": [],
+        "source": "index.js(bF)",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/leaderboard",
+        "query_params": [],
+        "source": "index.js(bF)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/leaderboard/search",
+        "query_params": [],
+        "source": "index.js(bF)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my",
+        "query_params": [],
+        "source": "index.js(bz)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my-block-status",
+        "query_params": [],
+        "source": "index.js(bB)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/my/marks-analysis",
+        "query_params": [],
+        "source": "index.js(by)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/regulation/{id}",
+        "query_params": [],
+        "source": "index.js(by)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/student-info",
+        "query_params": [],
+        "source": "index.js(by)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/detail-update/my-access",
+        "query_params": [],
+        "source": "index.js(bT)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/detail-update/my-verification",
+        "query_params": [],
+        "source": "index.js(bT)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/github",
+        "query_params": [],
+        "source": "StudentPulseView-PA9HwQcO.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/grading",
+        "query_params": [],
+        "source": "gradingApi-U0I_xoYZ.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/leetcode",
+        "query_params": [],
+        "source": "StudentPulseView-PA9HwQcO.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/mimo/eligibility",
+        "query_params": [],
+        "source": "mimoApplicationApi-CFxWdO3W.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/mimo/mine",
+        "query_params": [],
+        "source": "mimoApplicationApi-CFxWdO3W.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/stipend",
+        "query_params": [],
+        "source": "StipendDetails-fneUjc16.js",
+        "live_status": 404
+      },
+      {
+        "method": "GET",
+        "path": "/api/sessions/active",
+        "query_params": [],
+        "source": "StudentPulseView-PA9HwQcO.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Documents",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/documents",
+    "path": "lms/documents",
+    "endpoint_count": 1,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/files/vspace/session",
+        "query_params": [],
+        "source": "VSpaceDrive-DrD6KcQY.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Edit Document",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/documents/:id/edit",
+    "path": "lms/documents/:id/edit",
+    "endpoint_count": 1,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/files/{id}/editor",
+        "query_params": [],
+        "source": "index.js(cV)",
+        "live_status": null
+      }
+    ]
+  },
+  {
+    "label": "Profile",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/profile",
+    "path": "profile",
+    "endpoint_count": 4,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/auth/me",
+        "query_params": [],
+        "source": "ProfilePage-BsdMpJtt.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/auth/mfa/self/status",
+        "query_params": [],
+        "source": "ProfilePage-BsdMpJtt.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/sessions/active",
+        "query_params": [],
+        "source": "ProfilePage-BsdMpJtt.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/signature",
+        "query_params": [],
+        "source": "ProfilePage-BsdMpJtt.js",
+        "live_status": 404
+      }
+    ]
+  },
+  {
+    "label": "Leaderboard",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/leaderboard",
+    "path": "leaderboard",
+    "endpoint_count": 4,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/fees/student/{id}",
+        "query_params": [],
+        "source": "index.js(da)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/compare",
+        "query_params": [],
+        "source": "index.js(eP)",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/leaderboard",
+        "query_params": [],
+        "source": "index.js(da)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/course-result/leaderboard/search",
+        "query_params": [],
+        "source": "index.js(da)",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Notifications",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/notifications",
+    "path": "notifications",
+    "endpoint_count": 2,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/notifications",
+        "query_params": [
+          "page",
+          "limit"
+        ],
+        "source": "index.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/notifications/unread-count",
+        "query_params": [],
+        "source": "index.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Due List",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/due-list",
+    "path": "due-list",
+    "endpoint_count": 12,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/accounts/wallet/{id}",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/admission/wallet",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/fees",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/fees/receipt-item/{source_table}/{id}",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/bonafide",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/refunds/requests/my",
+        "query_params": [],
+        "source": "lmsRefundApi-bvhxF_pk.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/refunds/requests/{id}",
+        "query_params": [],
+        "source": "lmsRefundApi-bvhxF_pk.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/refunds/users/me/refund-eligibility",
+        "query_params": [],
+        "source": "lmsRefundApi-bvhxF_pk.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/scholarship-applications/my-status",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/scholarships/due-list/applicable",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/scholarships/due-list/context",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/scholarships/my-applications",
+        "query_params": [],
+        "source": "DueList-dbHbuUow.js",
+        "live_status": 404
+      }
+    ]
+  },
+  {
+    "label": "External Credits",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/credit-transfer",
+    "path": "credit-transfer",
+    "endpoint_count": 2,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/lms/credit-transfer/eligible-certifications",
+        "query_params": [],
+        "source": "creditTransferApi-CEv_oVuB.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/credit-transfer/mine",
+        "query_params": [],
+        "source": "creditTransferApi-CEv_oVuB.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Changelog",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/changelog",
+    "path": "changelog",
+    "endpoint_count": 6,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/changelog/feed",
+        "query_params": [],
+        "source": "index.js(eY)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/changelog/whats-new",
+        "query_params": [],
+        "source": "index.js(eY)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/files/quota",
+        "query_params": [],
+        "source": "index.js(q)",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/files/{id}/editor",
+        "query_params": [],
+        "source": "index.js(q)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/notices/can-post",
+        "query_params": [],
+        "source": "noticeApi-BFeMVcXm.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/notices/feed",
+        "query_params": [],
+        "source": "noticeApi-BFeMVcXm.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Settings",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/settings",
+    "path": "settings",
+    "endpoint_count": 3,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/permissions",
+        "query_params": [],
+        "source": "UserSettingsPage-Bn7L6K6Z.js",
+        "live_status": 404
+      },
+      {
+        "method": "GET",
+        "path": "/api/phd/guide-applications/{id}/certificate",
+        "query_params": [],
+        "source": "index.js(ce)",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/phd/guides",
+        "query_params": [],
+        "source": "index.js(ce)",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Wallets",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/wallets",
+    "path": "wallets",
+    "endpoint_count": 4,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/admission/wallet",
+        "query_params": [],
+        "source": "MyWallets-BinCGCSF.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/my-wallets",
+        "query_params": [],
+        "source": "MyWallets-BinCGCSF.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/my-wallets/food/transactions",
+        "query_params": [],
+        "source": "MyWallets-BinCGCSF.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/my-wallets/main/transactions",
+        "query_params": [],
+        "source": "MyWallets-BinCGCSF.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "Apply MIMO",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/mimo-apply",
+    "path": "mimo-apply",
+    "endpoint_count": 2,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/lms/mimo/eligibility",
+        "query_params": [],
+        "source": "mimoApplicationApi-CFxWdO3W.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/lms/mimo/mine",
+        "query_params": [],
+        "source": "mimoApplicationApi-CFxWdO3W.js",
+        "live_status": 200
+      }
+    ]
+  },
+  {
+    "label": "My Learning Course",
+    "category": "Account & Tools",
+    "url": "https://vstudy.saveetha.com/dashboard/lms/my-learning/course-window",
+    "path": "lms/my-learning/course-window",
+    "endpoint_count": 32,
+    "endpoints": [
+      {
+        "method": "GET",
+        "path": "/api/academic-cycle/list",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-attendance/course-offerings/{course_offering_id}/my-attendance",
+        "query_params": [],
+        "source": "MyLearningCourseWindow-BBr21hNW.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-learning",
+        "query_params": [],
+        "source": "CoursePlayerView-Djusw5km.js",
+        "live_status": 404
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-offering/my-learning-courses",
+        "query_params": [],
+        "source": "MyLearningCourseWindow-BBr21hNW.js",
+        "live_status": 200
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-offering/{id}/exams/{id2}/hall-ticket",
+        "query_params": [],
+        "source": "MyLearningCourseWindow-BBr21hNW.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-offering/{id}/my-grades",
+        "query_params": [],
+        "source": "MyLearningCourseWindow-BBr21hNW.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/cycle/{id}/courses",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/evaluations/{id}/all-marks",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/evaluations/{id}/questions",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/offerings/{id}/evaluations",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/offerings/{id}/evaluations/{id2}/marks",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/offerings/{id}/my-evaluations",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/offerings/{id}/my-evaluations/{id2}/leaderboard",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/offerings/{id}/my-evaluations/{id2}/review",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/overview",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": 400
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/subtopics/{id}/assignments",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/{id}",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/{id}/offerings",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/{id}/vquest/availability",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/{id}/vquest/questions",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/course-structure/{id}/vquest/topics",
+        "query_params": [],
+        "source": "courseStructureApi-DWeVCeAY.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/completions/{id}/repo",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/course-offerings/{id}/content",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/course-offerings/{id}/grading-queue",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/course-offerings/{id}/recommended",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/course-offerings/{id}/schedule",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/course-offerings/{id}/session",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/course-offerings/{id}/student-plan",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/items/{id}/submissions",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/structures/{id}/content",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/structures/{id}/recommended",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      },
+      {
+        "method": "GET",
+        "path": "/api/session-plan/structures/{id}/recommended/{id2}",
+        "query_params": [],
+        "source": "sessionPlanApi-BWo0oTsp.js",
+        "live_status": null
+      }
+    ]
+  }
+]

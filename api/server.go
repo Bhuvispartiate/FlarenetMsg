@@ -1429,6 +1429,38 @@ func main() {
 	})
 
 	vstudyAPI := api.Group("/vstudy")
+	vstudyAPI.POST("/import-session", func(c *gin.Context) {
+		rawBytes, err := c.GetRawData()
+		if err != nil || len(rawBytes) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "empty session payload"})
+			return
+		}
+		var check struct {
+			Cookies []interface{} `json:"cookies"`
+		}
+		if err := json.Unmarshal(rawBytes, &check); err != nil || len(check.Cookies) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "invalid session payload or empty cookies"})
+			return
+		}
+		if err := vstudyStore.SaveSessionPayload(c.Request.Context(), string(rawBytes)); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		gwURL := strings.TrimRight(strings.TrimSpace(os.Getenv("VSTUDY_GATEWAY_URL")), "/")
+		if gwURL != "" {
+			req, reqErr := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, gwURL+"/auth/import-session", strings.NewReader(string(rawBytes)))
+			if reqErr == nil {
+				req.Header.Set("Content-Type", "application/json")
+				if apiKey := strings.TrimSpace(os.Getenv("VSTUDY_API_KEY")); apiKey != "" {
+					req.Header.Set("x-api-key", apiKey)
+				}
+				if resp, doErr := (&http.Client{Timeout: 10 * time.Second}).Do(req); doErr == nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "VStudy session imported to Neon and cloud gateway"})
+	})
 	vstudyAPI.GET("/sync-state", func(c *gin.Context) {
 		hashes, err := vstudyStore.ListCacheHashes(c.Request.Context())
 		if err != nil {

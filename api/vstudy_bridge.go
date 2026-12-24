@@ -78,6 +78,11 @@ func (s *VStudyStore) migrate() error {
 			value TEXT NOT NULL,
 			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		)`,
+		`CREATE TABLE IF NOT EXISTS vstudy_session (
+			id VARCHAR(32) PRIMARY KEY,
+			payload TEXT NOT NULL,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
 	}
 	for _, q := range queries {
 		if _, err := s.db.Exec(q); err != nil {
@@ -171,6 +176,16 @@ func (s *VStudyStore) UpsertSyncState(ctx context.Context, k, v string) error {
 		 VALUES ($1, $2, $3)
 		 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
 		k, v, time.Now().UTC(),
+	)
+	return err
+}
+
+func (s *VStudyStore) SaveSessionPayload(ctx context.Context, rawJSON string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO vstudy_session (id, payload, updated_at)
+		 VALUES ('default', $1, $2)
+		 ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at`,
+		rawJSON, time.Now().UTC(),
 	)
 	return err
 }
