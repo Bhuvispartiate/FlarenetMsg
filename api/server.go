@@ -1437,7 +1437,14 @@ func main() {
 		}
 		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(gwURL + "/health")
 		if err != nil {
-			c.JSON(http.StatusOK, gin.H{"success": false, "configured": true, "gateway_url": gwURL, "error": err.Error()})
+			logTail := ""
+			if rawLog, readErr := os.ReadFile("/tmp/vstudy.log"); readErr == nil {
+				if len(rawLog) > 2000 {
+					rawLog = rawLog[len(rawLog)-2000:]
+				}
+				logTail = string(rawLog)
+			}
+			c.JSON(http.StatusOK, gin.H{"success": false, "configured": true, "gateway_url": gwURL, "error": err.Error(), "log_tail": logTail})
 			return
 		}
 		defer resp.Body.Close()
