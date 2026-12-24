@@ -1133,17 +1133,7 @@ func parseReadOnlyInstanceSet(raw string) map[string]bool {
 }
 
 func NewMonitorService(store *MonitorStore, hub *InboxHub, im *InstanceManager, assistant *AssistantService) *MonitorService {
-	mode := strings.ToLower(strings.TrimSpace(os.Getenv("MONITOR_ALERT_MODE")))
-	if mode == "" {
-		mode = "smart"
-	}
-	var kw []string
-	for _, part := range strings.Split(os.Getenv("MONITOR_ALERT_KEYWORDS"), ",") {
-		p := strings.ToLower(strings.TrimSpace(part))
-		if p != "" {
-			kw = append(kw, p)
-		}
-	}
+	mode := "off"
 	aiTriage := strings.EqualFold(strings.TrimSpace(os.Getenv("MONITOR_AI_TRIAGE")), "true")
 	debounce := 90 * time.Second
 	if rawSec := strings.TrimSpace(os.Getenv("MONITOR_ANALYZE_DEBOUNCE_SEC")); rawSec != "" {
@@ -1157,7 +1147,7 @@ func NewMonitorService(store *MonitorStore, hub *InboxHub, im *InstanceManager, 
 		im:              im,
 		assistant:       assistant,
 		alertMode:       mode,
-		envKeywords:     kw,
+		envKeywords:     nil,
 		aiTriage:        aiTriage,
 		readOnlyNames:   parseReadOnlyInstanceSet(os.Getenv("READONLY_INSTANCES")),
 		chatNameCache:   make(map[string]string),
@@ -1396,12 +1386,6 @@ func (m *MonitorService) HandleReadOnlyMessage(wm *WhatsAppManager, evt *events.
 
 	// Queue chat for continuous 24x7 rolling context analysis + auto-labeling + OKF memory sync.
 	m.MarkChatDirty(msg.InstanceName, msg.ChatJID)
-
-	if msg.IsFromMe || time.Since(ts) > maxOfflineMessageAge || m.alertMode == "off" {
-		return
-	}
-
-	m.evaluateAndAlert(ctx, msg)
 }
 
 // MarkChatDirty queues a Main Account chat for debounced 24x7 rolling context analysis
@@ -1756,11 +1740,6 @@ func (m *MonitorService) AutoLabelChats(ctx context.Context, instanceName, chatQ
 	return results, nil
 }
 
-var defaultUrgentAlertKeywords = []string{
-	"urgent", "asap", "immediately", "emergency", "deadline", "invoice", "payment",
-	"call me", "meeting", "otp", "important", "action required", "follow up", "follow-up",
-}
-
 func (m *MonitorService) matchAlertTrigger(ctx context.Context, msg InboxMessage) (matched bool, reason string, autoRemindMins int) {
 	rules, err := m.store.ListRules(ctx, msg.InstanceName)
 	lowerBody := strings.ToLower(msg.Body)
@@ -1790,24 +1769,6 @@ func (m *MonitorService) matchAlertTrigger(ctx context.Context, msg InboxMessage
 					}
 				}
 				return true, fmt.Sprintf("rule #%d (%s: %s)", r.ID, r.RuleType, r.Pattern), remindMins
-			}
-		}
-	}
-
-	for _, kw := range m.envKeywords {
-		if strings.Contains(lowerBody, kw) {
-			return true, "keyword: " + kw, 0
-		}
-	}
-
-	if m.alertMode == "all_dm" && !msg.IsGroup {
-		return true, "all_dm", 0
-	}
-
-	if m.alertMode == "smart" && !msg.IsGroup {
-		for _, kw := range defaultUrgentAlertKeywords {
-			if strings.Contains(lowerBody, kw) {
-				return true, "urgent cue: " + kw, 0
 			}
 		}
 	}

@@ -61,6 +61,6 @@ services:
       - key: READONLY_INSTANCE_API_KEY
         sync: false
       - key: MONITOR_ALERT_MODE
-        value: "smart"
+        value: "off"
       - key: MONITOR_ALERT_KEYWORDS
-        value: "urgent,asap,invoice,payment,deadline,meeting,otp"
+        value: ""
