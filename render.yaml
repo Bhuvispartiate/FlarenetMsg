@@ -56,10 +56,12 @@ services:
         value: "../WINGMAN_SKILL.md"
       - key: ASSISTANT_SYSTEM_PROMPT
         value: "You are WingMan, Chief Digital Officer (CDO) of Flarenet Company."
+      - key: MAIN_ACCOUNT_MONITOR_ENABLED
+        value: "false"
       - key: READONLY_INSTANCES
-        value: "Bhuvi"
+        value: ""
       - key: READONLY_INSTANCE_NAME
-        value: "Bhuvi"
+        value: ""
       - key: READONLY_INSTANCE_API_KEY
         sync: false
       - key: MONITOR_ALERT_MODE

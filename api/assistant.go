@@ -30,6 +30,7 @@ type AssistantConfig struct {
 	TimezoneName         string
 	Location             *time.Location
 	DailyBriefingEnabled bool
+	MainMonitorEnabled   bool
 	BriefingHour         int
 	BriefingMinute       int
 	SystemPersona      string
@@ -81,6 +82,7 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 		}
 	}
 	dailyBriefingEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("DAILY_BRIEFING_ENABLED")), "true")
+	mainMonitorEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("MAIN_ACCOUNT_MONITOR_ENABLED")), "true")
 
 	reasoningModel := strings.TrimSpace(os.Getenv("GEMINI_REASONING_MODEL"))
 	if reasoningModel == "" {
@@ -101,6 +103,7 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 		TimezoneName:         tzName,
 		Location:             loc,
 		DailyBriefingEnabled: dailyBriefingEnabled,
+		MainMonitorEnabled:   mainMonitorEnabled,
 		BriefingHour:         bHour,
 		BriefingMinute:       bMin,
 		SystemPersona:        strings.TrimSpace(os.Getenv("ASSISTANT_SYSTEM_PROMPT")),
@@ -581,7 +584,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		memoryIndex, _ = a.store.ListMemoryIndex(ctx, phone, 60)
 		companyIndex, _ = a.store.ListMemoryIndex(ctx, CompanyMemoryPhone, 60)
 		sessionSummary, _ = a.store.GetSessionSummary(ctx, phone)
-		if isOwner && a.monitor != nil && a.monitor.store != nil {
+		if isOwner && a.cfg.MainMonitorEnabled && a.monitor != nil && a.monitor.store != nil {
 			mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
 			if mainInst == "" {
 				mainInst = "Bhuvi"

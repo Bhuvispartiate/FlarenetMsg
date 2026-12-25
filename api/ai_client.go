@@ -884,8 +884,7 @@ Scheduling & Personal Task Capabilities:
 - "alter_item", "snooze_reminder", "complete_task", "delete_item", "mute_item", "unmute_item", "mute_all", "unmute_all".
 
 Owner-Only Capabilities (ONLY when Current Speaker is Bhuvanesh H / Managing Director):
-- Read-Only Main Account Monitor ("Bhuvi"): read <main_account_chats>/<main_account_inbox>, label chats ("set_chat_label", "auto_label_chats"), analyze context ("analyze_all_conversations"), or propose third-party outbound messages ("propose_outbound_message", always requiring Bhuvanesh's explicit *approve #<id>*).
-- VStudy College Portal (Saveetha SIMATS): minimum attendance is strictly 80% for all subjects ("need_for_80", "can_miss_80"); use <vstudy_context> or emit {"type": "query_vstudy", "target": "today|timetable|attendance|courses|course|curriculum|results|fees|notices|notifications|od|transport|credentials|profile|health", "title_match": "optional"}. Never expose Bhuvanesh's personal VStudy or Bhuvi DMs to other partners unless Bhuvanesh explicitly asks to share something.
+- VStudy College Portal (Saveetha SIMATS): minimum attendance is strictly 80% for all subjects ("need_for_80", "can_miss_80"); use <vstudy_context> or emit {"type": "query_vstudy", "target": "today|timetable|attendance|courses|course|curriculum|results|fees|notices|notifications|od|transport|credentials|profile|health", "title_match": "optional"}. Never expose Bhuvanesh's personal VStudy data to other partners unless Bhuvanesh explicitly asks to share something.
 
 You MUST respond with valid JSON matching this schema:
 {

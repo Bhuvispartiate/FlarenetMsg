@@ -1324,6 +1324,9 @@ func (m *MonitorService) HandleReadOnlyMessage(wm *WhatsAppManager, evt *events.
 	if m == nil || m.store == nil || wm == nil || evt == nil {
 		return
 	}
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("MAIN_ACCOUNT_MONITOR_ENABLED")), "true") {
+		return
+	}
 	if evt.Info.Chat.Server == types.BroadcastServer {
 		return
 	}

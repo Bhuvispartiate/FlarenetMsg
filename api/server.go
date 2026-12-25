@@ -225,7 +225,12 @@ func (im *InstanceManager) LoadInstances() error {
 	}
 	_ = rows.Close()
 
+	mainMonitorEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("MAIN_ACCOUNT_MONITOR_ENABLED")), "true")
 	for _, item := range saved {
+		if item.readOnly && !mainMonitorEnabled {
+			fmt.Printf("[WA] Skipping read-only Main Account '%s' (MAIN_ACCOUNT_MONITOR_ENABLED is false)\n", item.name)
+			continue
+		}
 		parsedJID, err := types.ParseJID(item.jid)
 		if err != nil {
 			continue
@@ -844,14 +849,19 @@ func main() {
 	}
 	assistant.SetTeam(teamStore)
 
-	if roName := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME")); roName != "" {
-		im.EnsureReadOnlyInstance(roName, os.Getenv("READONLY_INSTANCE_API_KEY"))
+	mainMonitorEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("MAIN_ACCOUNT_MONITOR_ENABLED")), "true")
+	if mainMonitorEnabled {
+		if roName := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME")); roName != "" {
+			im.EnsureReadOnlyInstance(roName, os.Getenv("READONLY_INSTANCE_API_KEY"))
+		}
 	}
 
 	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
 	defer cancelScheduler()
 	go assistant.RunScheduler(schedulerCtx)
-	go monitor.RunContextAnalyzer(schedulerCtx)
+	if mainMonitorEnabled {
+		go monitor.RunContextAnalyzer(schedulerCtx)
+	}
 	go func() {
 		select {
 		case <-schedulerCtx.Done():
