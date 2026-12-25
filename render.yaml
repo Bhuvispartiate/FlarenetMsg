@@ -17,7 +17,7 @@ services:
       - key: DASHBOARD_PASS
         sync: false
       - key: ALLOWED_SENDER_PHONES
-        value: "919360406137"
+        value: "919360406137,917094925601,919840532597,916382932327,919042923927"
       - key: ASSISTANT_INSTANCE_NAME
         value: "WingMan"
       - key: AI_PROVIDER
@@ -46,6 +46,8 @@ services:
         value: "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b"
       - key: APP_TIMEZONE
         value: "Asia/Kolkata"
+      - key: DAILY_BRIEFING_ENABLED
+        value: "false"
       - key: DAILY_BRIEFING_TIME
         value: "08:00"
       - key: ASSISTANT_DEBOUNCE_MS
@@ -53,7 +55,7 @@ services:
       - key: ASSISTANT_SKILL_FILE
         value: "../WINGMAN_SKILL.md"
       - key: ASSISTANT_SYSTEM_PROMPT
-        value: "Your name is WingMan."
+        value: "You are WingMan, Chief Digital Officer (CDO) of Flarenet Company."
       - key: READONLY_INSTANCES
         value: "Bhuvi"
       - key: READONLY_INSTANCE_NAME

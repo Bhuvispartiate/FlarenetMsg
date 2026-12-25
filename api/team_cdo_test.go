@@ -1,0 +1,181 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFlarenetTeamRosterAndInterComms(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_team_cdo.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	aStore, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+	tStore, err := NewTeamStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewTeamStore failed: %v", err)
+	}
+
+	cfg := LoadAssistantConfigFromEnv()
+	if cfg.DailyBriefingEnabled {
+		t.Fatalf("expected DailyBriefingEnabled to default to false")
+	}
+	for _, wantPhone := range []string{"919360406137", "917094925601", "919840532597", "916382932327", "919042923927"} {
+		if _, ok := cfg.AllowedSet[wantPhone]; !ok {
+			t.Fatalf("expected Flarenet partner %s to be allowlisted", wantPhone)
+		}
+	}
+
+	if !IsFlarenetOwner("919360406137") || IsFlarenetOwner("917094925601") {
+		t.Fatalf("owner check mismatch")
+	}
+	if m := ResolveTeamMember("rohit"); m == nil || m.Role != "Director of Technology" {
+		t.Fatalf("unexpected ResolveTeamMember('rohit'): %#v", m)
+	}
+	if m := ResolveTeamMember("Project Manager"); m == nil || m.Name != "Tharun Kumar" {
+		t.Fatalf("unexpected ResolveTeamMember('Project Manager'): %#v", m)
+	}
+
+	svc := NewAssistantService(im, aStore, cfg)
+	svc.SetTeam(tStore)
+
+	ctx := context.Background()
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	nowLocal := time.Date(2026, 12, 25, 10, 0, 0, 0, loc)
+
+	// 1. Test queued team message delivery & read marking
+	deliverLater := false
+	receipts := svc.applyActionsWithContext(ctx, "917094925601", nowLocal, nil, nil, nil, nil, nil, []AIAction{
+		{
+			Type:       "leave_team_message",
+			TitleMatch: "Rohit",
+			Content:    "Check RyskMen API deployment before 5 PM.",
+			DeliverNow: &deliverLater,
+		},
+		{
+			Type:     "add_note",
+			Scope:    "company",
+			NoteType: "PROJECT",
+			Title:    "RyskMen Account",
+			Content:  "RyskMen total budget is 51,000 INR.",
+		},
+		{
+			Type:       "assign_team_task",
+			TitleMatch: "Tharun",
+			Title:      "Follow up with Narayana Industries",
+			DueDate:    "2026-12-26",
+		},
+	})
+	if len(receipts) != 3 {
+		t.Fatalf("expected 3 receipts, got %#v", receipts)
+	}
+
+	unread, err := tStore.ListUnreadFor(ctx, "919840532597")
+	if err != nil || len(unread) != 1 || unread[0].FromName != "Aswath S" {
+		t.Fatalf("unexpected unread for Rohit: %#v err=%v", unread, err)
+	}
+
+	// Saying "hi" when unread team messages exist must NOT be swallowed by canned greeting
+	if _, handled := svc.tryZeroCostNaturalAction(ctx, "919840532597", "hi", nowLocal); handled {
+		t.Fatalf("expected 'hi' with unread team messages to fall through to full CDO delivery")
+	}
+
+	// Shared company note is visible under CompanyMemoryPhone
+	compNotes, err := aStore.ListRecentNotes(ctx, CompanyMemoryPhone, 10)
+	if err != nil || len(compNotes) != 1 || !strings.Contains(compNotes[0].Content, "51,000") {
+		t.Fatalf("unexpected shared company notes: %#v err=%v", compNotes, err)
+	}
+
+	// Assigned task appears under Tharun's phone
+	tharunTasks, err := aStore.ListOpenTasks(ctx, "919042923927")
+	if err != nil || len(tharunTasks) != 1 || !strings.Contains(tharunTasks[0].Title, "Assigned by Aswath S") {
+		t.Fatalf("unexpected Tharun tasks: %#v err=%v", tharunTasks, err)
+	}
+}
+
+func TestShiftRecentlyFiredReminderTargetsFiredNotUnrelated(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_fired_shift.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	aStore, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+
+	cfg := LoadAssistantConfigFromEnv()
+	svc := NewAssistantService(im, aStore, cfg)
+	ctx := context.Background()
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	phone := "919360406137"
+
+	// #1: Future unrelated reminder
+	tomorrow := time.Date(2026, 12, 26, 9, 0, 0, 0, loc)
+	id1, _, err := aStore.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:    phone,
+		Title:    "Prepare for Narayana Industries Industrial Visit",
+		RemindAt: tomorrow,
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule #1 failed: %v", err)
+	}
+
+	// #2: Reminder that just fired at 10:00 AM and transitioned to DONE
+	firedTime := time.Date(2026, 12, 25, 10, 0, 0, 0, loc)
+	id2, _, err := aStore.CreateSchedule(ctx, CreateScheduleParams{
+		Phone:    phone,
+		Title:    "Check with Ponneri TN Labour Office regd ECS Creation",
+		RemindAt: firedTime,
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule #2 failed: %v", err)
+	}
+	due, err := aStore.GetDueReminders(ctx, firedTime.Add(1*time.Minute))
+	if err != nil || len(due) != 1 || due[0].ID != id2 {
+		t.Fatalf("expected #2 to be due, got %#v err=%v", due, err)
+	}
+	if err := aStore.AdvanceReminderAfterSend(ctx, due[0], firedTime, reminderRepeatInterval, loc); err != nil {
+		t.Fatalf("AdvanceReminderAfterSend failed: %v", err)
+	}
+
+	active, _ := aStore.ListActiveReminders(ctx, phone)
+	recentFired, err := aStore.ListRecentlyNotifiedReminders(ctx, phone, firedTime.Add(-1*time.Hour))
+	if err != nil || len(recentFired) != 1 || recentFired[0].ID != id2 {
+		t.Fatalf("expected recently fired #2, got %#v err=%v", recentFired, err)
+	}
+
+	// User says "Shift that to 11 o clock" without repeating title or ID
+	receipts := svc.applyActionsWithContext(ctx, phone, firedTime.Add(1*time.Minute), active, recentFired, nil, nil, nil, []AIAction{
+		{
+			Type:      "alter_item",
+			Target:    "reminder",
+			LocalTime: "2026-12-25 11:00",
+		},
+	})
+	if len(receipts) != 1 || !strings.Contains(receipts[0], "#2") {
+		t.Fatalf("expected #2 to be shifted (not #%d), got receipts: %#v", id1, receipts)
+	}
+
+	activeAfter, _ := aStore.ListActiveReminders(ctx, phone)
+	if len(activeAfter) != 2 {
+		t.Fatalf("expected #2 to be reactivated alongside #1 (2 active), got %d", len(activeAfter))
+	}
+}

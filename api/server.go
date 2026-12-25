@@ -837,6 +837,13 @@ func main() {
 	vstudySvc := NewVStudyService(vstudyStore, assistant, assistant.cfg.Location)
 	assistant.SetVStudy(vstudySvc)
 
+	teamStore, err := NewTeamStore(im.db, im.isSQLite)
+	if err != nil {
+		fmt.Printf("[FATAL] Failed to initialize Team Store: %v\n", err)
+		os.Exit(1)
+	}
+	assistant.SetTeam(teamStore)
+
 	if roName := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME")); roName != "" {
 		im.EnsureReadOnlyInstance(roName, os.Getenv("READONLY_INSTANCE_API_KEY"))
 	}
@@ -1566,6 +1573,22 @@ func main() {
 			events = make([]VStudyEvent, 0)
 		}
 		c.JSON(http.StatusOK, gin.H{"success": true, "data": events})
+	})
+
+	api.GET("/team/messages", func(c *gin.Context) {
+		phone := normalizePhone(c.Query("phone"))
+		if phone == "" {
+			phone = FlarenetOwnerPhone
+		}
+		msgs, err := teamStore.ListRecentFor(c.Request.Context(), phone, 25)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		if msgs == nil {
+			msgs = make([]TeamMessage, 0)
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": msgs, "roster": FlarenetDefaultRoster})
 	})
 
 	// Embedded HTTP MCP endpoint (secured by AuthMiddleware)

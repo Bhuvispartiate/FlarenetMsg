@@ -462,6 +462,18 @@ func (s *AssistantStore) AppendChatTurn(ctx context.Context, phone, userText, as
 	return tx.Commit()
 }
 
+func (s *AssistantStore) AppendAssistantNotification(ctx context.Context, phone, text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO ai_chat_history (sender_phone, role, content) VALUES ($1, 'assistant', $2)`,
+		phone, trimmed,
+	)
+	return err
+}
+
 func (s *AssistantStore) GetRecentHistory(ctx context.Context, phone string, limit int) ([]ChatMessage, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT role, content, created_at FROM (
@@ -630,6 +642,28 @@ func (s *AssistantStore) ListActiveReminders(ctx context.Context, phone string) 
 		 WHERE sender_phone = $1 AND status IN ('PENDING', 'IN_PROGRESS', 'NOTIFYING')
 		 ORDER BY COALESCE(schedule_from, remind_at) ASC`,
 		phone,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Reminder
+	for rows.Next() {
+		if r, err := scanReminder(rows); err == nil {
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *AssistantStore) ListRecentlyNotifiedReminders(ctx context.Context, phone string, since time.Time) ([]Reminder, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+reminderSelectCols+`
+		 FROM ai_reminders
+		 WHERE sender_phone = $1 AND last_notified_at IS NOT NULL AND last_notified_at >= $2
+		 ORDER BY last_notified_at DESC LIMIT 5`,
+		phone, since.UTC(),
 	)
 	if err != nil {
 		return nil, err
@@ -841,7 +875,7 @@ func (s *AssistantStore) SnoozeReminder(ctx context.Context, phone string, id in
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE ai_reminders
 		 SET status = 'PENDING', repeat_count = 0, remind_at = $1, next_notify_at = $1
-		 WHERE id = $2 AND sender_phone = $3 AND status IN ('PENDING', 'IN_PROGRESS', 'NOTIFYING')`,
+		 WHERE id = $2 AND sender_phone = $3 AND status IN ('PENDING', 'IN_PROGRESS', 'NOTIFYING', 'DONE')`,
 		untilUTC, id, phone,
 	)
 	if err != nil {

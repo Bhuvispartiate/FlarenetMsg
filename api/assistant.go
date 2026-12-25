@@ -24,13 +24,14 @@ const (
 )
 
 type AssistantConfig struct {
-	AllowedPhones      []string
-	AllowedSet         map[string]struct{}
-	InstanceName       string
-	TimezoneName       string
-	Location           *time.Location
-	BriefingHour       int
-	BriefingMinute     int
+	AllowedPhones        []string
+	AllowedSet           map[string]struct{}
+	InstanceName         string
+	TimezoneName         string
+	Location             *time.Location
+	DailyBriefingEnabled bool
+	BriefingHour         int
+	BriefingMinute       int
 	SystemPersona      string
 	SkillFile          string
 	Debounce           time.Duration
@@ -71,6 +72,15 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 	}
 
 	allowedList, allowedSet := parseAllowedPhones(os.Getenv("ALLOWED_SENDER_PHONES"))
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("DISABLE_DEFAULT_TEAM")), "true") {
+		for _, tm := range FlarenetDefaultRoster {
+			if _, exists := allowedSet[tm.Phone]; !exists {
+				allowedSet[tm.Phone] = struct{}{}
+				allowedList = append(allowedList, tm.Phone)
+			}
+		}
+	}
+	dailyBriefingEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("DAILY_BRIEFING_ENABLED")), "true")
 
 	reasoningModel := strings.TrimSpace(os.Getenv("GEMINI_REASONING_MODEL"))
 	if reasoningModel == "" {
@@ -90,6 +100,7 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 		InstanceName:         strings.TrimSpace(os.Getenv("ASSISTANT_INSTANCE_NAME")),
 		TimezoneName:         tzName,
 		Location:             loc,
+		DailyBriefingEnabled: dailyBriefingEnabled,
 		BriefingHour:         bHour,
 		BriefingMinute:       bMin,
 		SystemPersona:        strings.TrimSpace(os.Getenv("ASSISTANT_SYSTEM_PROMPT")),
@@ -158,6 +169,7 @@ type AssistantService struct {
 	im      *InstanceManager
 	monitor *MonitorService
 	vstudy  *VStudyService
+	team    *TeamStore
 
 	mu      sync.Mutex
 	batches map[string]*messageBatch
@@ -173,6 +185,10 @@ func (a *AssistantService) SetMonitor(m *MonitorService) {
 
 func (a *AssistantService) SetVStudy(v *VStudyService) {
 	a.vstudy = v
+}
+
+func (a *AssistantService) SetTeam(t *TeamStore) {
+	a.team = t
 }
 
 func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg AssistantConfig) *AssistantService {
@@ -479,7 +495,8 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		return
 	}
 
-	if a.vstudy != nil {
+	isOwner := !isNonOwnerPartner(phone) && (IsFlarenetOwner(phone) || len(a.cfg.AllowedPhones) == 0 || phone == a.cfg.AllowedPhones[0])
+	if isOwner && a.vstudy != nil {
 		if reply, handled := a.vstudy.TryFastCommand(ctx, userText, nowLocal); handled {
 			fmt.Printf("[AI] Zero-quota VStudy reply for %s\n", phone)
 			if _, err := wm.SendTextMessage(phone, reply); err != nil {
@@ -506,6 +523,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	if err != nil {
 		fmt.Printf("[AI] Reminders load warning: %v\n", err)
 	}
+	recentFired, _ := a.store.ListRecentlyNotifiedReminders(ctx, phone, nowLocal.Add(-2*time.Hour))
 	tasks, err := a.store.ListOpenTasks(ctx, phone)
 	if err != nil {
 		fmt.Printf("[AI] Tasks load warning: %v\n", err)
@@ -514,6 +532,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	if err != nil {
 		fmt.Printf("[AI] Notes load warning: %v\n", err)
 	}
+	companyNotes, _ := a.store.ListRecentNotes(ctx, CompanyMemoryPhone, 20)
 
 	if isScheduleOrListQuery(userText) {
 		fmt.Printf("[AI] Direct schedule/list reply for %s...\n", phone)
@@ -527,14 +546,24 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 
 	fmt.Printf("[AI] Processing message from %s via instance '%s'...\n", phone, wm.instanceName)
 	omitState := isCasualSocialMessage(userText)
-	deepReasoning := !omitState && requiresDeepReasoning(userText)
+	deepReasoning := !omitState && (requiresDeepReasoning(userText) || strings.Contains(userText, "\n"))
 	var recalledNotes []Note
+	var recalledCompanyNotes []Note
 	var recalledHistory []ChatMessage
 	var memoryIndex []Note
+	var companyIndex []Note
+	var unreadTeam []TeamMessage
+	var recentTeam []TeamMessage
 	var chatDirectory []ChatLabel
 	var recentInbox []InboxMessage
 	var pendingSends []PendingSend
 	var sessionSummary string
+	if a.team != nil {
+		unreadTeam, _ = a.team.ListUnreadFor(ctx, phone)
+		if !omitState {
+			recentTeam, _ = a.team.ListRecentFor(ctx, phone, 12)
+		}
+	}
 	if !omitState {
 		excludeIDs := make(map[int64]bool, len(notes))
 		for _, n := range notes {
@@ -544,9 +573,15 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		if err != nil {
 			fmt.Printf("[AI] Memory recall warning: %v\n", err)
 		}
+		excludeComp := make(map[int64]bool, len(companyNotes))
+		for _, n := range companyNotes {
+			excludeComp[n.ID] = true
+		}
+		recalledCompanyNotes, _, _ = a.store.RecallRelevantMemory(ctx, CompanyMemoryPhone, userText, excludeComp, 0, 10, 0)
 		memoryIndex, _ = a.store.ListMemoryIndex(ctx, phone, 60)
+		companyIndex, _ = a.store.ListMemoryIndex(ctx, CompanyMemoryPhone, 60)
 		sessionSummary, _ = a.store.GetSessionSummary(ctx, phone)
-		if a.monitor != nil && a.monitor.store != nil {
+		if isOwner && a.monitor != nil && a.monitor.store != nil {
 			mainInst := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME"))
 			if mainInst == "" {
 				mainInst = "Bhuvi"
@@ -585,30 +620,51 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	}
 
 	var vstudyContext string
-	if !omitState && a.vstudy != nil {
+	if isOwner && !omitState && a.vstudy != nil {
 		vstudyContext = a.preloadVStudyContext(ctx, userText)
 	}
 
+	speakerName := "Bhuvanesh H"
+	speakerRole := "Managing Director"
+	if m := ResolveTeamMember(phone); m != nil {
+		speakerName = m.Name
+		speakerRole = m.Role
+	} else if !isOwner {
+		speakerName = phone
+		speakerRole = "Partner"
+	}
+
+	mergedCompanyNotes := append(companyNotes, recalledCompanyNotes...)
 	payload := AIContextPayload{
-		NowLocal:        nowLocal.Format("2006-01-02 15:04:05 -07:00 (Monday)"),
-		Timezone:        a.cfg.TimezoneName,
-		UserMessage:     userText,
-		OmitState:       omitState,
-		DeepReasoning:   deepReasoning,
-		SessionSummary:  sessionSummary,
-		History:         history,
-		RecalledHistory: recalledHistory,
-		Reminders:       reminders,
-		OpenTasks:       tasks,
-		MemoryIndex:     memoryIndex,
-		RecentNotes:     notes,
-		RecalledNotes:   recalledNotes,
-		ChatDirectory:   chatDirectory,
-		RecentInbox:     recentInbox,
-		PendingSends:    pendingSends,
-		VStudyContext:   vstudyContext,
-		SkillMarkdown:   a.loadSkillMarkdown(),
-		CustomPersona:   a.cfg.SystemPersona,
+		NowLocal:             nowLocal.Format("2006-01-02 15:04:05 -07:00 (Monday)"),
+		Timezone:             a.cfg.TimezoneName,
+		SpeakerPhone:         phone,
+		SpeakerName:          speakerName,
+		SpeakerRole:          speakerRole,
+		IsOwner:              isOwner,
+		UserMessage:          userText,
+		OmitState:            omitState,
+		DeepReasoning:        deepReasoning,
+		SessionSummary:       sessionSummary,
+		History:              history,
+		RecalledHistory:      recalledHistory,
+		Reminders:            reminders,
+		RecentFiredReminders: recentFired,
+		OpenTasks:            tasks,
+		MemoryIndex:          memoryIndex,
+		RecentNotes:          notes,
+		RecalledNotes:        recalledNotes,
+		CompanyNotes:         mergedCompanyNotes,
+		CompanyIndex:         companyIndex,
+		TeamRoster:           FlarenetDefaultRoster,
+		UnreadTeamMessages:   unreadTeam,
+		RecentTeamMessages:   recentTeam,
+		ChatDirectory:        chatDirectory,
+		RecentInbox:          recentInbox,
+		PendingSends:         pendingSends,
+		VStudyContext:        vstudyContext,
+		SkillMarkdown:        a.loadSkillMarkdown(),
+		CustomPersona:        a.cfg.SystemPersona,
 	}
 	res, err := a.ai.Analyze(ctx, payload)
 	if err != nil {
@@ -617,7 +673,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		return
 	}
 
-	if a.vstudy != nil && hasVStudyQueryAction(res.Actions) {
+	if isOwner && a.vstudy != nil && hasVStudyQueryAction(res.Actions) {
 		if vctx := a.resolveVStudyQueryContext(ctx, res.Actions); vctx != "" {
 			payload.VStudyContext = vctx
 			payload.CorrectiveNote = "You now have the requested live-synced <vstudy_context>. Answer the user's question directly and accurately (and emit any needed schedule/reminder/task/note actions, without repeating query_vstudy)."
@@ -639,7 +695,17 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	allNotes = append(allNotes, notes...)
 	allNotes = append(allNotes, recalledNotes...)
 	allNotes = append(allNotes, memoryIndex...)
-	receipts := a.applyActions(ctx, phone, nowLocal, reminders, tasks, allNotes, res.Actions)
+	allCompanyNotes := make([]Note, 0, len(mergedCompanyNotes)+len(companyIndex))
+	allCompanyNotes = append(allCompanyNotes, mergedCompanyNotes...)
+	allCompanyNotes = append(allCompanyNotes, companyIndex...)
+	receipts := a.applyActionsWithContext(ctx, phone, nowLocal, reminders, recentFired, tasks, allNotes, allCompanyNotes, res.Actions)
+	if a.team != nil && len(unreadTeam) > 0 {
+		var unreadIDs []int64
+		for _, um := range unreadTeam {
+			unreadIDs = append(unreadIDs, um.ID)
+		}
+		_ = a.team.MarkReadFor(ctx, phone, unreadIDs)
+	}
 	if res.SessionSummary != "" {
 		_ = a.store.SetSessionSummary(ctx, phone, res.SessionSummary)
 	}
@@ -835,6 +901,58 @@ func resolveTargetNoteID(act AIAction, notes []Note) int64 {
 }
 
 func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLocal time.Time, activeReminders []Reminder, openTasks []Task, recentNotes []Note, actions []AIAction) []string {
+	return a.applyActionsWithContext(ctx, phone, nowLocal, activeReminders, nil, openTasks, recentNotes, nil, actions)
+}
+
+func resolveNoteTargetOwner(act AIAction, personalPhone string, personalNotes, companyNotes []Note) (string, int64) {
+	scope := strings.ToLower(strings.TrimSpace(act.Scope))
+	if scope == "company" || scope == "team" || scope == "shared" || scope == "flarenet" {
+		return CompanyMemoryPhone, resolveTargetNoteID(act, companyNotes)
+	}
+	if scope == "personal" {
+		return personalPhone, resolveTargetNoteID(act, personalNotes)
+	}
+	if id := resolveTargetNoteID(act, personalNotes); id > 0 {
+		// If explicit ID wasn't in personal notes, check companyNotes too
+		if act.ID > 0 {
+			for _, n := range personalNotes {
+				if n.ID == act.ID {
+					return personalPhone, id
+				}
+			}
+			for _, n := range companyNotes {
+				if n.ID == act.ID {
+					return CompanyMemoryPhone, act.ID
+				}
+			}
+		}
+		return personalPhone, id
+	}
+	if cid := resolveTargetNoteID(act, companyNotes); cid > 0 {
+		return CompanyMemoryPhone, cid
+	}
+	return personalPhone, act.ID
+}
+
+func resolveReminderWithFiredFallback(act AIAction, activeReminders, recentFired []Reminder) int64 {
+	if act.ID > 0 {
+		return act.ID
+	}
+	if strings.TrimSpace(act.TitleMatch) != "" || strings.TrimSpace(act.Title) != "" {
+		if id := resolveTargetReminderID(act, activeReminders); id > 0 {
+			return id
+		}
+		if id := resolveTargetReminderID(act, recentFired); id > 0 {
+			return id
+		}
+	}
+	if len(recentFired) > 0 {
+		return recentFired[0].ID
+	}
+	return resolveTargetReminderID(act, activeReminders)
+}
+
+func (a *AssistantService) applyActionsWithContext(ctx context.Context, phone string, nowLocal time.Time, activeReminders, recentFired []Reminder, openTasks []Task, recentNotes, companyNotes []Note, actions []AIAction) []string {
 	var receipts []string
 	for _, act := range actions {
 		fmt.Printf("[AI] Action for %s: type=%s target=%s id=%d\n", phone, act.Type, act.Target, act.ID)
@@ -907,17 +1025,17 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 		case "alter_item", "update_reminder":
 			target := strings.ToLower(strings.TrimSpace(act.Target))
 			if target == "note" {
-				noteID := resolveTargetNoteID(act, recentNotes)
+				noteOwner, noteID := resolveNoteTargetOwner(act, phone, recentNotes, companyNotes)
 				newContent := strings.TrimSpace(act.Content)
 				if noteID > 0 && (newContent != "" || strings.TrimSpace(act.Title) != "" || strings.TrimSpace(act.Tags) != "" || strings.TrimSpace(act.NoteType) != "") {
-					if err := a.store.UpdateMemoryNote(ctx, phone, noteID, act.NoteType, act.Title, act.Tags, newContent); err == nil {
+					if err := a.store.UpdateMemoryNote(ctx, noteOwner, noteID, act.NoteType, act.Title, act.Tags, newContent); err == nil {
 						receipts = append(receipts, fmt.Sprintf("✓ _Updated memory #%d_", noteID))
 					}
 				}
 				continue
 			}
 			isTask := target == "task"
-			if target == "" && act.ID <= 0 && len(resolveTargetReminderIDs(act, activeReminders)) == 0 && len(resolveTargetTaskIDs(act, openTasks)) > 0 {
+			if target == "" && act.ID <= 0 && len(resolveTargetReminderIDs(act, activeReminders)) == 0 && len(recentFired) == 0 && len(resolveTargetTaskIDs(act, openTasks)) > 0 {
 				isTask = true
 			}
 			if isTask {
@@ -952,7 +1070,7 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 				continue
 			}
 
-			targetID := resolveTargetReminderID(act, activeReminders)
+			targetID := resolveReminderWithFiredFallback(act, activeReminders, recentFired)
 			if targetID <= 0 {
 				continue
 			}
@@ -994,9 +1112,9 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 					}
 				}
 			case "note":
-				noteID := resolveTargetNoteID(act, recentNotes)
+				noteOwner, noteID := resolveNoteTargetOwner(act, phone, recentNotes, companyNotes)
 				if noteID > 0 {
-					if err := a.store.DeleteNote(ctx, phone, noteID); err == nil {
+					if err := a.store.DeleteNote(ctx, noteOwner, noteID); err == nil {
 						receipts = append(receipts, fmt.Sprintf("✓ _Deleted note #%d_", noteID))
 					}
 				}
@@ -1068,7 +1186,7 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 			if mins <= 0 {
 				mins = 15
 			}
-			targetID := resolveTargetReminderID(act, activeReminders)
+			targetID := resolveReminderWithFiredFallback(act, activeReminders, recentFired)
 			if targetID > 0 {
 				until := nowLocal.Add(time.Duration(mins) * time.Minute)
 				if err := a.store.SnoozeReminder(ctx, phone, targetID, until); err == nil {
@@ -1137,29 +1255,160 @@ func (a *AssistantService) applyActions(ctx context.Context, phone string, nowLo
 
 		case "add_note":
 			if strings.TrimSpace(act.Content) != "" {
-				if id, updated, err := a.store.UpsertMemoryNote(ctx, phone, act.NoteType, act.Title, act.Tags, act.Content); err == nil {
+				noteOwner := phone
+				scopeBadge := ""
+				if strings.EqualFold(strings.TrimSpace(act.Scope), "company") || strings.EqualFold(strings.TrimSpace(act.Scope), "team") {
+					noteOwner = CompanyMemoryPhone
+					scopeBadge = " [Flarenet]"
+				}
+				if id, updated, err := a.store.UpsertMemoryNote(ctx, noteOwner, act.NoteType, act.Title, act.Tags, act.Content); err == nil {
 					if updated {
-						receipts = append(receipts, fmt.Sprintf("✓ _Updated memory (#%d)_", id))
+						receipts = append(receipts, fmt.Sprintf("✓ _Updated%s memory (#%d)_", scopeBadge, id))
 					} else {
-						receipts = append(receipts, fmt.Sprintf("✓ _Saved to memory (#%d)_", id))
+						receipts = append(receipts, fmt.Sprintf("✓ _Saved%s to memory (#%d)_", scopeBadge, id))
 					}
 				}
 			}
 
 		case "update_note":
-			noteID := resolveTargetNoteID(act, recentNotes)
+			noteOwner, noteID := resolveNoteTargetOwner(act, phone, recentNotes, companyNotes)
 			newContent := strings.TrimSpace(act.Content)
 			if noteID > 0 && (newContent != "" || strings.TrimSpace(act.Title) != "" || strings.TrimSpace(act.Tags) != "" || strings.TrimSpace(act.NoteType) != "") {
-				if err := a.store.UpdateMemoryNote(ctx, phone, noteID, act.NoteType, act.Title, act.Tags, newContent); err == nil {
+				if err := a.store.UpdateMemoryNote(ctx, noteOwner, noteID, act.NoteType, act.Title, act.Tags, newContent); err == nil {
 					receipts = append(receipts, fmt.Sprintf("✓ _Updated memory #%d_", noteID))
 				}
 			}
 
 		case "delete_note":
-			noteID := resolveTargetNoteID(act, recentNotes)
+			noteOwner, noteID := resolveNoteTargetOwner(act, phone, recentNotes, companyNotes)
 			if noteID > 0 {
-				if err := a.store.DeleteNote(ctx, phone, noteID); err == nil {
+				if err := a.store.DeleteNote(ctx, noteOwner, noteID); err == nil {
 					receipts = append(receipts, fmt.Sprintf("✓ _Removed note #%d_", noteID))
+				}
+			}
+
+		case "leave_team_message":
+			if a.team != nil && strings.TrimSpace(act.Content) != "" {
+				senderName := "Bhuvanesh H"
+				senderRole := "Managing Director"
+				if sm := ResolveTeamMember(phone); sm != nil {
+					senderName = sm.Name
+					senderRole = sm.Role
+				}
+				targetQuery := strings.TrimSpace(act.TitleMatch)
+				if targetQuery == "" {
+					targetQuery = strings.TrimSpace(act.Phone)
+				}
+				if targetQuery == "" {
+					targetQuery = strings.TrimSpace(act.Title)
+				}
+				deliverNow := strings.EqualFold(strings.TrimSpace(act.Priority), "URGENT")
+				if act.DeliverNow != nil {
+					deliverNow = *act.DeliverNow
+				}
+
+				var targets []TeamMember
+				if strings.EqualFold(targetQuery, "all") || strings.EqualFold(targetQuery, "team") || strings.EqualFold(targetQuery, "everyone") {
+					for _, tm := range FlarenetDefaultRoster {
+						if tm.Phone != phone {
+							targets = append(targets, tm)
+						}
+					}
+				} else if tm := ResolveTeamMember(targetQuery); tm != nil {
+					targets = append(targets, *tm)
+				}
+
+				if len(targets) == 0 {
+					receipts = append(receipts, "⚠️ _Could not match team member — specify Bhuvanesh, Aswath, Rohit, Vishal, Tharun, or all._")
+					continue
+				}
+
+				wingmanWM := a.findConnectedInstance()
+				for _, tm := range targets {
+					status := "UNREAD"
+					msgID, err := a.team.LeaveMessage(ctx, TeamMessage{
+						FromPhone:  phone,
+						FromName:   senderName,
+						FromRole:   senderRole,
+						ToPhone:    tm.Phone,
+						ToName:     tm.Name,
+						ToRole:     tm.Role,
+						Message:    act.Content,
+						Priority:   act.Priority,
+						DeliverNow: deliverNow,
+						Status:     status,
+					})
+					if err != nil {
+						continue
+					}
+					if deliverNow && wingmanWM != nil && !wingmanWM.IsReadOnly() {
+						prioPrefix := "💬"
+						if strings.EqualFold(strings.TrimSpace(act.Priority), "URGENT") {
+							prioPrefix = "🚨"
+						}
+						outText := fmt.Sprintf("%s *Message from %s (%s):*\n%s", prioPrefix, senderName, senderRole, strings.TrimSpace(act.Content))
+						if _, sendErr := wingmanWM.SendTextMessage(tm.Phone, outText); sendErr == nil {
+							_ = a.team.MarkDelivered(ctx, msgID)
+							_ = a.store.AppendAssistantNotification(ctx, tm.Phone, outText)
+							receipts = append(receipts, fmt.Sprintf("📨 _Sent to *%s* (#msg-%d)_", tm.Name, msgID))
+							continue
+						}
+					}
+					receipts = append(receipts, fmt.Sprintf("📌 _Left message #msg-%d for *%s*_", msgID, tm.Name))
+				}
+			}
+
+		case "mark_team_messages_read":
+			if a.team != nil {
+				var ids []int64
+				if act.ID > 0 {
+					ids = []int64{act.ID}
+				}
+				_ = a.team.MarkReadFor(ctx, phone, ids)
+			}
+
+		case "assign_team_task":
+			if strings.TrimSpace(act.Title) != "" {
+				senderName := "Bhuvanesh H"
+				if sm := ResolveTeamMember(phone); sm != nil {
+					senderName = sm.Name
+				}
+				targetQuery := strings.TrimSpace(act.TitleMatch)
+				if targetQuery == "" {
+					targetQuery = strings.TrimSpace(act.Phone)
+				}
+				tm := ResolveTeamMember(targetQuery)
+				if tm == nil {
+					receipts = append(receipts, "⚠️ _Could not match Flarenet teammate for task assignment._")
+					continue
+				}
+				taskTitle := fmt.Sprintf("%s [Assigned by %s]", strings.TrimSpace(act.Title), senderName)
+				tid, err := a.store.CreateTask(ctx, tm.Phone, taskTitle, "TASK", act.DueDate, "PENDING", act.Recurrence, nil, nil)
+				if err == nil {
+					if strings.TrimSpace(act.LocalTime) != "" || strings.TrimSpace(act.RemindAt) != "" || act.DelayMinutes > 0 {
+						if rTime, rErr := resolveActionReminderTime(act, nowLocal, a.cfg.Location); rErr == nil && !rTime.Before(nowLocal.Add(-2*time.Minute)) {
+							_, _, _ = a.store.CreateSchedule(ctx, CreateScheduleParams{
+								Phone:      tm.Phone,
+								Title:      taskTitle,
+								ItemType:   "REMINDER",
+								RemindAt:   rTime,
+								Recurrence: normalizeRecurrence(act.Recurrence),
+								Status:     "PENDING",
+								MaxRepeats: 1,
+							})
+						}
+					}
+					if wingmanWM := a.findConnectedInstance(); wingmanWM != nil && !wingmanWM.IsReadOnly() && tm.Phone != phone {
+						dueNote := ""
+						if strings.TrimSpace(act.DueDate) != "" {
+							dueNote = " (due " + strings.TrimSpace(act.DueDate) + ")"
+						}
+						notifyText := fmt.Sprintf("📋 *New Flarenet Task (#%d) from %s:*\n%s%s", tid, senderName, strings.TrimSpace(act.Title), dueNote)
+						if _, sendErr := wingmanWM.SendTextMessage(tm.Phone, notifyText); sendErr == nil {
+							_ = a.store.AppendAssistantNotification(ctx, tm.Phone, notifyText)
+						}
+					}
+					receipts = append(receipts, fmt.Sprintf("📋 _Assigned task #%d to *%s*_", tid, tm.Name))
 				}
 			}
 
@@ -1406,13 +1655,13 @@ func (a *AssistantService) dispatchDueReminders(ctx context.Context, now time.Ti
 		schedLabel := r.RemindAt.In(a.cfg.Location).Format("3:04 PM")
 		var msg string
 		if r.MaxRepeats <= 1 {
-			msg = fmt.Sprintf("⏰ *Reminder* — %s\n%s", schedLabel, r.Title)
+			msg = fmt.Sprintf("⏰ *Reminder* (#%d) — %s\n%s", r.ID, schedLabel, r.Title)
 		} else {
 			attempt := r.RepeatCount + 1
 			if attempt >= r.MaxRepeats {
-				msg = fmt.Sprintf("⏰ *Final Reminder* (%d/%d) — %s\n%s", attempt, r.MaxRepeats, schedLabel, r.Title)
+				msg = fmt.Sprintf("⏰ *Final Reminder* (#%d, %d/%d) — %s\n%s", r.ID, attempt, r.MaxRepeats, schedLabel, r.Title)
 			} else {
-				msg = fmt.Sprintf("⏰ *Reminder* (%d/%d) — %s\n%s\n\n_Reply \"done\" or \"ok\" to stop repeats._", attempt, r.MaxRepeats, schedLabel, r.Title)
+				msg = fmt.Sprintf("⏰ *Reminder* (#%d, %d/%d) — %s\n%s\n\n_Reply \"done\" or \"ok\" to stop repeats._", r.ID, attempt, r.MaxRepeats, schedLabel, r.Title)
 			}
 		}
 
@@ -1420,6 +1669,7 @@ func (a *AssistantService) dispatchDueReminders(ctx context.Context, now time.Ti
 			fmt.Printf("[AI] Reminder send failed (id=%d): %v\n", r.ID, err)
 			continue
 		}
+		_ = a.store.AppendAssistantNotification(qCtx, r.SenderPhone, msg)
 		if err := a.store.AdvanceReminderAfterSend(qCtx, r, now, reminderRepeatInterval, a.cfg.Location); err != nil {
 			fmt.Printf("[AI] Reminder update failed (id=%d): %v\n", r.ID, err)
 		}
@@ -1427,7 +1677,7 @@ func (a *AssistantService) dispatchDueReminders(ctx context.Context, now time.Ti
 }
 
 func (a *AssistantService) maybeSendDailyBriefing(ctx context.Context, now time.Time) {
-	if len(a.cfg.AllowedPhones) == 0 {
+	if !a.cfg.DailyBriefingEnabled || len(a.cfg.AllowedPhones) == 0 {
 		return
 	}
 	nowLocal := now.In(a.cfg.Location)
@@ -1503,16 +1753,39 @@ func (a *AssistantService) tryZeroCostNaturalAction(ctx context.Context, phone, 
 	cleaned := strings.Trim(lower, ".!?,👍🙏😊🔥✨ ")
 	collapsed := collapseTrailingRepeats(cleaned)
 
+	if a.team != nil && (cleaned == "team messages" || cleaned == "check messages" || cleaned == "my messages" || cleaned == "any messages" || cleaned == "messages") {
+		msgs, err := a.team.ListRecentFor(ctx, phone, 10)
+		if err == nil {
+			_ = a.team.MarkReadFor(ctx, phone, nil)
+			return FormatTeamInboxSummary(msgs, a.cfg.Location), true
+		}
+	}
+
+	var unreadTeam []TeamMessage
+	if a.team != nil {
+		unreadTeam, _ = a.team.ListUnreadFor(ctx, phone)
+	}
+
 	switch collapsed {
 	case "hi", "hey", "hello":
+		if len(unreadTeam) > 0 {
+			return "", false
+		}
+		if m := ResolveTeamMember(phone); m != nil {
+			first := strings.Fields(m.Name)[0]
+			return fmt.Sprintf("Hey %s — what's on your mind?", first), true
+		}
 		return "Hey! What's on your plate?", true
 	case "good morning":
-		reminders, _ := a.store.ListActiveReminders(ctx, phone)
-		tasks, _ := a.store.ListOpenTasks(ctx, phone)
-		notes, _ := a.store.ListRecentNotes(ctx, phone, 5)
-		return formatDailyBriefing(nowLocal, reminders, tasks, notes, a.cfg.Location), true
+		if len(unreadTeam) > 0 {
+			return "", false
+		}
+		return "Morning! What are we tackling today?", true
 	case "good afternoon", "good evening":
-		return "Hey! How can I help?", true
+		if len(unreadTeam) > 0 {
+			return "", false
+		}
+		return "Hey! How's it going?", true
 	case "good night":
 		return "Good night! Everything is tracked for tomorrow.", true
 	case "thanks", "thank you", "thx", "ty":
