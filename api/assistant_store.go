@@ -15,6 +15,15 @@ type ChatMessage struct {
 	CreatedAt time.Time
 }
 
+type PartnerTurnSummary struct {
+	PartnerPhone string
+	PartnerName  string
+	PartnerRole  string
+	Role         string
+	Content      string
+	CreatedAt    time.Time
+}
+
 type Reminder struct {
 	ID           int64
 	SenderPhone  string
@@ -493,6 +502,47 @@ func (s *AssistantStore) GetRecentHistory(ctx context.Context, phone string, lim
 		if err := rows.Scan(&m.Role, &m.Content, &m.CreatedAt); err == nil {
 			out = append(out, m)
 		}
+	}
+	return out, rows.Err()
+}
+
+// GetRecentPartnerTurns returns recent Flarenet partner conversation turns (excluding excludePhone)
+// so the Managing Director's CDO assistant has visibility across team interactions.
+func (s *AssistantStore) GetRecentPartnerTurns(ctx context.Context, excludePhone string, limit int) ([]PartnerTurnSummary, error) {
+	if limit <= 0 || limit > 40 {
+		limit = 16
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT sender_phone, role, content, created_at FROM (
+			SELECT id, sender_phone, role, content, created_at FROM ai_chat_history
+			WHERE sender_phone != $1 ORDER BY id DESC LIMIT $2
+		) sub ORDER BY id ASC`,
+		excludePhone, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PartnerTurnSummary
+	for rows.Next() {
+		var sp, role, content string
+		var ts time.Time
+		if err := rows.Scan(&sp, &role, &content, &ts); err != nil {
+			continue
+		}
+		tm := ResolveTeamMember(sp)
+		if tm == nil {
+			continue
+		}
+		out = append(out, PartnerTurnSummary{
+			PartnerPhone: tm.Phone,
+			PartnerName:  tm.Name,
+			PartnerRole:  tm.Role,
+			Role:         role,
+			Content:      content,
+			CreatedAt:    ts,
+		})
 	}
 	return out, rows.Err()
 }

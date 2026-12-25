@@ -529,6 +529,10 @@ func (wm *WhatsAppManager) eventHandler(evt interface{}) {
 			go wm.im.assistant.HandleIncomingMessage(wm, v)
 		}
 
+	case *events.UndecryptableMessage:
+		fmt.Printf("[WA] Undecryptable incoming message on '%s': sender=%s chat=%s isUnavailable=%v decryptFailMode=%v\n",
+			wm.instanceName, v.Info.Sender.String(), v.Info.Chat.String(), v.IsUnavailable, v.DecryptFailMode)
+
 	case *events.Disconnected:
 		if wm.client != nil && wm.client.Store.ID != nil {
 			go func() {

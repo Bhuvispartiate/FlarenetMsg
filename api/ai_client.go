@@ -74,6 +74,7 @@ type AIContextPayload struct {
 	TeamRoster           []TeamMember
 	UnreadTeamMessages   []TeamMessage
 	RecentTeamMessages   []TeamMessage
+	PartnerActivity      []PartnerTurnSummary
 	ChatDirectory        []ChatLabel
 	RecentInbox          []InboxMessage
 	PendingSends         []PendingSend
@@ -976,9 +977,11 @@ OKF-Style Structured Memory (Personal vs. Flarenet Shared):
 Flarenet Inter-Communication, Handoffs & Team Tasks:
 - Always address the Current Speaker accurately by context (do not confuse Bhuvanesh with Aswath, Rohit, Vishal, or Tharun).
 - If <unread_team_messages> has unread messages waiting for the Current Speaker, deliver them naturally right away and emit {"type": "mark_team_messages_read"} so they are marked read.
-- "leave_team_message": Send or leave a message for any Flarenet partner ("title_match": "Aswath|Rohit|Vishal|Tharun|Bhuvanesh|all", "content": "clear message text", "priority": "NORMAL|URGENT", "deliver_now": true|false).
+- "leave_team_message": Send or leave a message for any Flarenet partner ("title_match": "Aswath|Rohit|Vishal|Tharun|Bhuvanesh|all", "content": "natural human message text", "priority": "NORMAL|URGENT", "deliver_now": true|false).
+  * Write "content" directly as a natural human WhatsApp message from WingMan (e.g. "Hey Tharun, Bhuvi and Vishal are asking for an update on Carl's project — how's it looking?"). Do NOT wrap it with robotic headers.
   * Set "deliver_now": true when the speaker asks to send/tell/ping/notify/message someone now (WingMan dispatches it on WhatsApp immediately).
   * Set "deliver_now": false when the speaker says "leave a message for X" or "tell X when they next message you".
+  * Multi-hop loops: When Partner A asks for an update that requires checking with Partner B (e.g. Vishal asking about Carl's work from Tharun), ping Partner B AND save a brief company/followup note (e.g. "[Handoff] Carl's project update requested by Vishal -> waiting on Tharun") so once Partner B replies, WingMan automatically closes the loop with Partner A + Bhuvi.
 - "assign_team_task": Assign a task/deliverable (and optional timed reminder) to a Flarenet teammate ("title_match": "teammate name or role", "title": "task title", "due_date": "optional YYYY-MM-DD", "local_time": "optional YYYY-MM-DD HH:MM") and notify them on WhatsApp.
 
 Scheduling & Personal Task Capabilities:
@@ -1091,6 +1094,18 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 				tm.ID, tm.Status, tm.FromName, tm.ToName, tm.CreatedAt.In(loc).Format("01-02 15:04"), tm.Message)
 		}
 		b.WriteString("</recent_team_comms>\n\n")
+	}
+
+	if !p.OmitState && len(p.PartnerActivity) > 0 {
+		b.WriteString("<recent_partner_activity>\n")
+		for _, pt := range p.PartnerActivity {
+			roleTag := pt.PartnerName
+			if pt.Role == "assistant" {
+				roleTag = "WingMan -> " + pt.PartnerName
+			}
+			fmt.Fprintf(&b, "  - [%s] %s: %q\n", pt.CreatedAt.In(loc).Format("01-02 15:04"), roleTag, pt.Content)
+		}
+		b.WriteString("</recent_partner_activity>\n\n")
 	}
 
 	if !p.OmitState {

@@ -1213,6 +1213,7 @@ func (m *MonitorService) IsReadOnlyName(name string) bool {
 }
 
 func extractInboxPayload(msg *waProto.Message) (msgType string, body string, ok bool) {
+	msg = unwrapWhatsAppMessage(msg)
 	if msg == nil {
 		return "", "", false
 	}

@@ -253,6 +253,51 @@ func (s *TeamStore) ListRecentFor(ctx context.Context, phone string, limit int) 
 	return s.scanTeamMessages(rows)
 }
 
+func (s *TeamStore) ListRecentAll(ctx context.Context, limit int) ([]TeamMessage, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, from_phone, from_name, from_role, to_phone, to_name, to_role, message, priority, deliver_now, status, created_at, read_at
+		 FROM team_messages
+		 ORDER BY id DESC LIMIT $1`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return s.scanTeamMessages(rows)
+}
+
+// formatOutboundTeamMessage formats a direct Flarenet WhatsApp relay naturally without
+// forcing a robotic banner when the message already identifies the sender or WingMan.
+func formatOutboundTeamMessage(senderName, priority, content string) string {
+	body := strings.TrimSpace(content)
+	if body == "" {
+		return ""
+	}
+	isUrgent := strings.EqualFold(strings.TrimSpace(priority), "URGENT")
+	lower := strings.ToLower(body)
+	firstName := strings.ToLower(strings.Fields(senderName)[0])
+	mentionsContext := strings.Contains(lower, "wingman") ||
+		strings.Contains(lower, strings.ToLower(senderName)) ||
+		(firstName != "" && strings.Contains(lower, firstName)) ||
+		(senderName == "Bhuvanesh H" && strings.Contains(lower, "bhuvi")) ||
+		(senderName == "Aswath S" && strings.Contains(lower, "aswa"))
+
+	if mentionsContext {
+		if isUrgent && !strings.HasPrefix(body, "🚨") {
+			return "🚨 " + body
+		}
+		return body
+	}
+	if isUrgent {
+		return fmt.Sprintf("🚨 *Urgent from %s:*\n%s", senderName, body)
+	}
+	return fmt.Sprintf("💬 *From %s:* %s", senderName, body)
+}
+
 func (s *TeamStore) MarkDelivered(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE team_messages SET status = 'DELIVERED' WHERE id = $1`, id)
 	return err

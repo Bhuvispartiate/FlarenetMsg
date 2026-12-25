@@ -19,7 +19,7 @@ const (
 	reminderRepeatInterval = 5 * time.Minute
 	urgentReminderRepeats  = 3
 	staleReminderCutoff    = 2 * time.Hour
-	maxOfflineMessageAge   = 10 * time.Minute
+	maxOfflineMessageAge   = 30 * time.Minute
 	defaultDebounce        = time.Duration(0)
 )
 
@@ -314,7 +314,34 @@ const (
 	kindUnsupportedMedia
 )
 
+// unwrapWhatsAppMessage unwraps disappearing/ephemeral, view-once, edited, or
+// caption wrappers so downstream extractors inspect the underlying message.
+func unwrapWhatsAppMessage(msg *waProto.Message) *waProto.Message {
+	for i := 0; i < 6 && msg != nil; i++ {
+		switch {
+		case msg.GetEphemeralMessage() != nil && msg.GetEphemeralMessage().GetMessage() != nil:
+			msg = msg.GetEphemeralMessage().GetMessage()
+		case msg.GetViewOnceMessage() != nil && msg.GetViewOnceMessage().GetMessage() != nil:
+			msg = msg.GetViewOnceMessage().GetMessage()
+		case msg.GetViewOnceMessageV2() != nil && msg.GetViewOnceMessageV2().GetMessage() != nil:
+			msg = msg.GetViewOnceMessageV2().GetMessage()
+		case msg.GetViewOnceMessageV2Extension() != nil && msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
+			msg = msg.GetViewOnceMessageV2Extension().GetMessage()
+		case msg.GetDocumentWithCaptionMessage() != nil && msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
+		case msg.GetEditedMessage() != nil && msg.GetEditedMessage().GetMessage() != nil:
+			msg = msg.GetEditedMessage().GetMessage()
+		case msg.GetDeviceSentMessage() != nil && msg.GetDeviceSentMessage().GetMessage() != nil:
+			msg = msg.GetDeviceSentMessage().GetMessage()
+		default:
+			return msg
+		}
+	}
+	return msg
+}
+
 func classifyMessage(msg *waProto.Message) (incomingKind, string) {
+	msg = unwrapWhatsAppMessage(msg)
 	if msg == nil {
 		return kindIgnore, ""
 	}
@@ -377,6 +404,9 @@ func (a *AssistantService) isInstanceAllowed(instanceName string) bool {
 
 func (a *AssistantService) resolveSenderPhone(wm *WhatsAppManager, info types.MessageInfo) string {
 	candidates := []types.JID{info.Sender, info.SenderAlt}
+	if !info.IsGroup && !info.Chat.IsEmpty() {
+		candidates = append(candidates, info.Chat)
+	}
 	for _, jid := range candidates {
 		if jid.IsEmpty() {
 			continue
@@ -386,12 +416,22 @@ func (a *AssistantService) resolveSenderPhone(wm *WhatsAppManager, info types.Me
 		}
 	}
 
-	if info.Sender.Server == types.HiddenUserServer && wm != nil && wm.client != nil && wm.client.Store != nil && wm.client.Store.LIDs != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		pn, err := wm.client.Store.LIDs.GetPNForLID(ctx, info.Sender)
-		if err == nil && !pn.IsEmpty() && pn.User != "" {
-			return normalizePhone(pn.User)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, jid := range candidates {
+		if jid.IsEmpty() || jid.Server != types.HiddenUserServer {
+			continue
+		}
+		if wm != nil && wm.client != nil && wm.client.Store != nil && wm.client.Store.LIDs != nil {
+			if pn, err := wm.client.Store.LIDs.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() && pn.User != "" {
+				return normalizePhone(pn.User)
+			}
+		}
+		if wm != nil && wm.im != nil && wm.im.db != nil && jid.User != "" {
+			var pn string
+			if err := wm.im.db.QueryRowContext(ctx, `SELECT pn FROM whatsmeow_lid_map WHERE lid = $1 LIMIT 1`, jid.User).Scan(&pn); err == nil && strings.TrimSpace(pn) != "" {
+				return normalizePhone(pn)
+			}
 		}
 	}
 	return ""
@@ -414,12 +454,15 @@ func (a *AssistantService) HandleIncomingMessage(wm *WhatsAppManager, evt *event
 		return
 	}
 	if !evt.Info.Timestamp.IsZero() && time.Since(evt.Info.Timestamp) > maxOfflineMessageAge {
+		fmt.Printf("[AI] Ignored stale offline message (age=%s, sender=%s, chat=%s)\n",
+			time.Since(evt.Info.Timestamp).Truncate(time.Second), evt.Info.Sender.String(), evt.Info.Chat.String())
 		return
 	}
 
 	senderPhone := a.resolveSenderPhone(wm, evt.Info)
 	if senderPhone == "" {
-		fmt.Printf("[AI] Could not resolve phone for sender=%s alt=%s\n", evt.Info.Sender.String(), evt.Info.SenderAlt.String())
+		fmt.Printf("[AI] Could not resolve phone for sender=%s alt=%s chat=%s push=%q\n",
+			evt.Info.Sender.String(), evt.Info.SenderAlt.String(), evt.Info.Chat.String(), evt.Info.PushName)
 		return
 	}
 	if _, ok := a.cfg.AllowedSet[senderPhone]; !ok {
@@ -428,6 +471,9 @@ func (a *AssistantService) HandleIncomingMessage(wm *WhatsAppManager, evt *event
 	}
 
 	kind, text := classifyMessage(evt.Message)
+	if kind == kindIgnore {
+		fmt.Printf("[AI] Ignored non-text/wrapper message from %s (sender=%s)\n", senderPhone, evt.Info.Sender.String())
+	}
 	switch kind {
 	case kindIgnore:
 		return
@@ -592,6 +638,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	var companyIndex []Note
 	var unreadTeam []TeamMessage
 	var recentTeam []TeamMessage
+	var partnerActivity []PartnerTurnSummary
 	var chatDirectory []ChatLabel
 	var recentInbox []InboxMessage
 	var pendingSends []PendingSend
@@ -599,7 +646,12 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	if a.team != nil {
 		unreadTeam, _ = a.team.ListUnreadFor(ctx, phone)
 		if !omitState {
-			recentTeam, _ = a.team.ListRecentFor(ctx, phone, 12)
+			if isOwner {
+				recentTeam, _ = a.team.ListRecentAll(ctx, 20)
+				partnerActivity, _ = a.store.GetRecentPartnerTurns(ctx, phone, 16)
+			} else {
+				recentTeam, _ = a.team.ListRecentFor(ctx, phone, 12)
+			}
 		}
 	}
 	if !omitState {
@@ -697,6 +749,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		TeamRoster:           FlarenetDefaultRoster,
 		UnreadTeamMessages:   unreadTeam,
 		RecentTeamMessages:   recentTeam,
+		PartnerActivity:      partnerActivity,
 		ChatDirectory:        chatDirectory,
 		RecentInbox:          recentInbox,
 		PendingSends:         pendingSends,
@@ -1380,11 +1433,7 @@ func (a *AssistantService) applyActionsWithContext(ctx context.Context, phone st
 						continue
 					}
 					if deliverNow && wingmanWM != nil && !wingmanWM.IsReadOnly() {
-						prioPrefix := "💬"
-						if strings.EqualFold(strings.TrimSpace(act.Priority), "URGENT") {
-							prioPrefix = "🚨"
-						}
-						outText := fmt.Sprintf("%s *Message from %s (%s):*\n%s", prioPrefix, senderName, senderRole, strings.TrimSpace(act.Content))
+						outText := formatOutboundTeamMessage(senderName, act.Priority, act.Content)
 						if _, sendErr := wingmanWM.SendTextMessage(tm.Phone, outText); sendErr == nil {
 							_ = a.team.MarkDelivered(ctx, msgID)
 							_ = a.store.AppendAssistantNotification(ctx, tm.Phone, outText)

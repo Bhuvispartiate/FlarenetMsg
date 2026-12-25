@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestFlarenetTeamRosterAndInterComms(t *testing.T) {
@@ -291,5 +294,62 @@ func TestLoadAssistantConfigDisablesGeminiForRoundRobin(t *testing.T) {
 	}
 	if cfg.CloudflareAccountID != "acct-xyz" || cfg.CloudflareAPIToken != "tok-xyz" {
 		t.Fatalf("expected Cloudflare config loaded, got %+v", cfg)
+	}
+}
+
+func TestEphemeralUnwrapTeamFormattingAndPartnerVisibility(t *testing.T) {
+	// 1. Disappearing/ephemeral message unwrapping
+	ephemeral := &waProto.Message{
+		EphemeralMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				ExtendedTextMessage: &waProto.ExtendedTextMessage{
+					Text: proto.String("Any updates on carls work?"),
+				},
+			},
+		},
+	}
+	kind, txt := classifyMessage(ephemeral)
+	if kind != kindText || txt != "Any updates on carls work?" {
+		t.Fatalf("expected unwrapped ephemeral text, got kind=%v txt=%q", kind, txt)
+	}
+
+	// 2. Natural outbound team formatting (no robotic banner when sender/WingMan is named)
+	natural := formatOutboundTeamMessage("Bhuvanesh H", "NORMAL", "Hey Vishal — WingMan here, quick update on Carl's work.")
+	if strings.Contains(natural, "Message from Bhuvanesh H") || natural != "Hey Vishal — WingMan here, quick update on Carl's work." {
+		t.Fatalf("unexpected formatted message: %q", natural)
+	}
+	plainRelay := formatOutboundTeamMessage("Aswath S", "NORMAL", "Push the build before 5 PM.")
+	if !strings.HasPrefix(plainRelay, "💬 *From Aswath S:*") {
+		t.Fatalf("expected short From attribution for unattributed relay, got %q", plainRelay)
+	}
+
+	// 3. Cross-partner visibility for Managing Director
+	dbPath := filepath.Join(t.TempDir(), "test_partner_vis.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+	aStore, _ := NewAssistantStore(im.db, im.isSQLite)
+	tStore, _ := NewTeamStore(im.db, im.isSQLite)
+
+	ctx := context.Background()
+	_ = aStore.AppendChatTurn(ctx, "916382932327", "Any updates on carls work?", "Checking with Tharun right now.")
+	_, _ = tStore.LeaveMessage(ctx, TeamMessage{
+		FromPhone: "919360406137", FromName: "Bhuvanesh H", FromRole: "Managing Director",
+		ToPhone: "919042923927", ToName: "Tharun Kumar", ToRole: "Project Manager",
+		Message: "Status on Carl's project?", Status: "DELIVERED",
+	})
+
+	partnerTurns, err := aStore.GetRecentPartnerTurns(ctx, FlarenetOwnerPhone, 10)
+	if err != nil || len(partnerTurns) != 2 || partnerTurns[0].PartnerName != "Vishal Nayagam" {
+		t.Fatalf("expected Vishal partner turns visible to owner, got %#v err=%v", partnerTurns, err)
+	}
+	allTeam, err := tStore.ListRecentAll(ctx, 10)
+	if err != nil || len(allTeam) != 1 || allTeam[0].ToName != "Tharun Kumar" {
+		t.Fatalf("expected ListRecentAll to include Tharun message, got %#v err=%v", allTeam, err)
 	}
 }
