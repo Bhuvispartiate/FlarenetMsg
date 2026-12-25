@@ -736,17 +736,21 @@ func buildHealthHandler(startTime time.Time, im *InstanceManager, assistant *Ass
 		}
 		if assistant != nil && assistant.ai != nil {
 			aiInfo = gin.H{
-				"configured":        assistant.ai.IsConfigured(),
-				"provider_mode":     assistant.ai.provider,
-				"provider_order":    assistant.ai.providerOrder(),
-				"gemini_disabled":   assistant.ai.disableGemini,
-				"gemini_keys":       assistant.ai.GeminiKeyCount(),
-				"openrouter_keys":   len(assistant.ai.openrouterKeys),
-				"groq_keys":         len(assistant.ai.groqKeys),
-				"custom_ai":         assistant.ai.hasProvider("custom"),
-				"custom_models":     assistant.ai.customModels,
-				"cloudflare_ai":     assistant.ai.hasProvider("cloudflare"),
-				"cloudflare_models": assistant.ai.cloudflareModels,
+				"configured":                  assistant.ai.IsConfigured(),
+				"provider_mode":               assistant.ai.provider,
+				"provider_order":              assistant.ai.providerOrder(),
+				"gemini_disabled":             assistant.ai.disableGemini,
+				"gemini_keys":                 assistant.ai.GeminiKeyCount(),
+				"openrouter_keys":             len(assistant.ai.openrouterKeys),
+				"groq_keys":                   len(assistant.ai.groqKeys),
+				"custom_ai":                   assistant.ai.hasProvider("custom"),
+				"custom_models":               assistant.ai.customModels,
+				"custom_fast_models":          assistant.ai.customFastModels,
+				"custom_reasoning_models":     assistant.ai.customReasoningModels,
+				"cloudflare_ai":               assistant.ai.hasProvider("cloudflare"),
+				"cloudflare_models":           assistant.ai.cloudflareModels,
+				"cloudflare_fast_models":      assistant.ai.cloudflareFastModels,
+				"cloudflare_reasoning_models": assistant.ai.cloudflareReasoningModels,
 			}
 		}
 

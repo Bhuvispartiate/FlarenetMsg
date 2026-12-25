@@ -48,13 +48,17 @@ type AssistantConfig struct {
 	OpenRouterModel      string
 	GroqAPIKeys          []string
 	GroqModel            string
-	CustomAIURL          string
-	CustomAIKey          string
-	CustomAIModel        string
-	CloudflareAccountID  string
-	CloudflareAPIURL     string
-	CloudflareAPIToken   string
-	CloudflareAIModel    string
+	CustomAIURL               string
+	CustomAIKey               string
+	CustomAIModel             string
+	CustomAIFastModel         string
+	CustomAIReasoningModel    string
+	CloudflareAccountID       string
+	CloudflareAPIURL          string
+	CloudflareAPIToken        string
+	CloudflareAIModel         string
+	CloudflareFastModel       string
+	CloudflareReasoningModel  string
 }
 
 func LoadAssistantConfigFromEnv() AssistantConfig {
@@ -119,39 +123,69 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 	if cfToken == "" {
 		cfToken = strings.TrimSpace(os.Getenv("CF_API_TOKEN"))
 	}
+	cfFast := strings.TrimSpace(os.Getenv("CF_AI_FAST_MODEL"))
+	cfReason := strings.TrimSpace(os.Getenv("CF_AI_REASONING_MODEL"))
+	if cfToken != "" {
+		if cfFast == "" {
+			cfFast = "@cf/qwen/qwen3.8-27b,@cf/zai-org/glm-4.7-flash,@cf/mistralai/mistral-small-3.1-24b-instruct,@cf/meta/llama-4-scout-17b-16e-instruct,@cf/openai/gpt-oss-20b"
+		}
+		if cfReason == "" {
+			cfReason = "@cf/openai/gpt-oss-120b,@cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/google/gemma-4-26b-a4b-it,@cf/qwen/qwen3.8-27b"
+		}
+	}
+
+	customURL := strings.TrimSpace(os.Getenv("CUSTOM_AI_URL"))
+	customModel := strings.TrimSpace(os.Getenv("CUSTOM_AI_MODEL"))
+	customFast := strings.TrimSpace(os.Getenv("CUSTOM_AI_FAST_MODEL"))
+	customReason := strings.TrimSpace(os.Getenv("CUSTOM_AI_REASONING_MODEL"))
+	if strings.Contains(strings.ToLower(customURL), "nvidia.com") {
+		if customModel == "" {
+			customModel = "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+		}
+		if customFast == "" {
+			customFast = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,nvidia/nemotron-3.5-lightning-30b-a3b"
+		}
+		if customReason == "" {
+			customReason = "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+		}
+	}
 
 	return AssistantConfig{
-		AllowedPhones:        allowedList,
-		AllowedSet:           allowedSet,
-		InstanceName:         strings.TrimSpace(os.Getenv("ASSISTANT_INSTANCE_NAME")),
-		TimezoneName:         tzName,
-		Location:             loc,
-		DailyBriefingEnabled: dailyBriefingEnabled,
-		MainMonitorEnabled:   mainMonitorEnabled,
-		BriefingHour:         bHour,
-		BriefingMinute:       bMin,
-		SystemPersona:        strings.TrimSpace(os.Getenv("ASSISTANT_SYSTEM_PROMPT")),
-		SkillFile:            strings.TrimSpace(os.Getenv("ASSISTANT_SKILL_FILE")),
-		Debounce:             debounce,
-		AIProvider:           aiProvider,
-		DisableGemini:        disableGemini,
-		OllamaURL:            strings.TrimSpace(os.Getenv("OLLAMA_URL")),
-		OllamaModel:          strings.TrimSpace(os.Getenv("OLLAMA_MODEL")),
-		GeminiAPIKeys:        parseAPIKeyList(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:          strings.TrimSpace(os.Getenv("GEMINI_MODEL")),
-		GeminiReasoningModel: reasoningModel,
-		GeminiFallbackModels: fallbackModels,
-		OpenRouterKeys:       parseAPIKeyList(os.Getenv("OPENROUTER_API_KEYS"), os.Getenv("OPENROUTER_API_KEY")),
-		OpenRouterModel:      strings.TrimSpace(os.Getenv("OPENROUTER_MODEL")),
-		GroqAPIKeys:          parseAPIKeyList(os.Getenv("GROQ_API_KEYS"), os.Getenv("GROQ_API_KEY")),
-		GroqModel:            strings.TrimSpace(os.Getenv("GROQ_MODEL")),
-		CustomAIURL:          strings.TrimSpace(os.Getenv("CUSTOM_AI_URL")),
-		CustomAIKey:          strings.TrimSpace(os.Getenv("CUSTOM_AI_KEY")),
-		CustomAIModel:        strings.TrimSpace(os.Getenv("CUSTOM_AI_MODEL")),
-		CloudflareAccountID:  strings.TrimSpace(os.Getenv("CF_ACCOUNT_ID")),
-		CloudflareAPIURL:     strings.TrimSpace(os.Getenv("CF_AI_URL")),
-		CloudflareAPIToken:   cfToken,
-		CloudflareAIModel:    cfModel,
+		AllowedPhones:            allowedList,
+		AllowedSet:               allowedSet,
+		InstanceName:             strings.TrimSpace(os.Getenv("ASSISTANT_INSTANCE_NAME")),
+		TimezoneName:             tzName,
+		Location:                 loc,
+		DailyBriefingEnabled:     dailyBriefingEnabled,
+		MainMonitorEnabled:       mainMonitorEnabled,
+		BriefingHour:             bHour,
+		BriefingMinute:           bMin,
+		SystemPersona:            strings.TrimSpace(os.Getenv("ASSISTANT_SYSTEM_PROMPT")),
+		SkillFile:                strings.TrimSpace(os.Getenv("ASSISTANT_SKILL_FILE")),
+		Debounce:                 debounce,
+		AIProvider:               aiProvider,
+		DisableGemini:            disableGemini,
+		OllamaURL:                strings.TrimSpace(os.Getenv("OLLAMA_URL")),
+		OllamaModel:              strings.TrimSpace(os.Getenv("OLLAMA_MODEL")),
+		GeminiAPIKeys:            parseAPIKeyList(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:              strings.TrimSpace(os.Getenv("GEMINI_MODEL")),
+		GeminiReasoningModel:     reasoningModel,
+		GeminiFallbackModels:     fallbackModels,
+		OpenRouterKeys:           parseAPIKeyList(os.Getenv("OPENROUTER_API_KEYS"), os.Getenv("OPENROUTER_API_KEY")),
+		OpenRouterModel:          strings.TrimSpace(os.Getenv("OPENROUTER_MODEL")),
+		GroqAPIKeys:              parseAPIKeyList(os.Getenv("GROQ_API_KEYS"), os.Getenv("GROQ_API_KEY")),
+		GroqModel:                strings.TrimSpace(os.Getenv("GROQ_MODEL")),
+		CustomAIURL:              customURL,
+		CustomAIKey:              strings.TrimSpace(os.Getenv("CUSTOM_AI_KEY")),
+		CustomAIModel:            customModel,
+		CustomAIFastModel:        customFast,
+		CustomAIReasoningModel:   customReason,
+		CloudflareAccountID:      strings.TrimSpace(os.Getenv("CF_ACCOUNT_ID")),
+		CloudflareAPIURL:         strings.TrimSpace(os.Getenv("CF_AI_URL")),
+		CloudflareAPIToken:       cfToken,
+		CloudflareAIModel:        cfModel,
+		CloudflareFastModel:      cfFast,
+		CloudflareReasoningModel: cfReason,
 	}
 }
 
@@ -240,11 +274,13 @@ func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg Assista
 	if len(cfg.GroqAPIKeys) > 0 {
 		ai.ConfigureGroqKeys(cfg.GroqAPIKeys)
 	}
-	if cfg.CustomAIURL != "" && cfg.CustomAIModel != "" {
+	if cfg.CustomAIURL != "" && (cfg.CustomAIModel != "" || cfg.CustomAIFastModel != "" || cfg.CustomAIReasoningModel != "") {
 		ai.ConfigureCustomOpenAI(cfg.CustomAIURL, cfg.CustomAIKey, cfg.CustomAIModel)
+		ai.SetCustomModelTiers(cfg.CustomAIFastModel, cfg.CustomAIReasoningModel)
 	}
 	if cfg.CloudflareAPIToken != "" && (cfg.CloudflareAccountID != "" || cfg.CloudflareAPIURL != "") {
 		ai.ConfigureCloudflare(cfg.CloudflareAccountID, cfg.CloudflareAPIToken, cfg.CloudflareAIModel, cfg.CloudflareAPIURL)
+		ai.SetCloudflareModelTiers(cfg.CloudflareFastModel, cfg.CloudflareReasoningModel)
 	}
 	if len(cfg.AllowedPhones) == 0 {
 		fmt.Println("[AI] WARN: ALLOWED_SENDER_PHONES is empty — incoming messages will not trigger AI replies.")

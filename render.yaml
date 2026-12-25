@@ -29,7 +29,11 @@ services:
       - key: CF_API_TOKEN
         sync: false
       - key: CF_AI_MODEL
-        value: "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+        value: "@cf/openai/gpt-oss-120b,@cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/qwen/qwen3.8-27b"
+      - key: CF_AI_FAST_MODEL
+        value: "@cf/qwen/qwen3.8-27b,@cf/zai-org/glm-4.7-flash,@cf/mistralai/mistral-small-3.1-24b-instruct,@cf/meta/llama-4-scout-17b-16e-instruct,@cf/openai/gpt-oss-20b"
+      - key: CF_AI_REASONING_MODEL
+        value: "@cf/openai/gpt-oss-120b,@cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/google/gemma-4-26b-a4b-it,@cf/qwen/qwen3.8-27b"
       - key: OPENROUTER_API_KEY
         sync: false
       - key: OPENROUTER_MODEL
@@ -43,7 +47,11 @@ services:
       - key: CUSTOM_AI_KEY
         sync: false
       - key: CUSTOM_AI_MODEL
-        value: "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b"
+        value: "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+      - key: CUSTOM_AI_FAST_MODEL
+        value: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,nvidia/nemotron-3.5-lightning-30b-a3b"
+      - key: CUSTOM_AI_REASONING_MODEL
+        value: "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3.5-lightning-30b-a3b,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
       - key: APP_TIMEZONE
         value: "Asia/Kolkata"
       - key: DAILY_BRIEFING_ENABLED

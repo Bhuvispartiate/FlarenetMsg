@@ -353,3 +353,87 @@ func TestEphemeralUnwrapTeamFormattingAndPartnerVisibility(t *testing.T) {
 		t.Fatalf("expected ListRecentAll to include Tharun message, got %#v err=%v", allTeam, err)
 	}
 }
+
+func TestUseCaseTieredPriorityAndRoundRobin(t *testing.T) {
+	var seen []string
+
+	makeServer := func(tag string, failModel string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			seen = append(seen, tag+":"+req.Model)
+			if req.Model == failModel {
+				http.Error(w, "throttled", http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"choices": []map[string]interface{}{
+					{"message": map[string]string{"content": `{"reply":"ok","actions":[]}`}},
+				},
+			})
+		}))
+	}
+
+	nvSrv := makeServer("nv", "nv-fast-1")
+	defer nvSrv.Close()
+	cfSrv := makeServer("cf", "cf-reason-1")
+	defer cfSrv.Close()
+
+	client := NewAIClient("round_robin", "", "", nil, "", "", "", time.UTC)
+	client.SetDisableGemini(true)
+	client.ConfigureCustomOpenAI(nvSrv.URL, "nv-k", "nv-general")
+	client.SetCustomModelTiers("nv-fast-1,nv-fast-2", "nv-reason-1,nv-reason-2")
+	client.ConfigureCloudflare("acct", "cf-k", "cf-general", cfSrv.URL)
+	client.SetCloudflareModelTiers("cf-fast-1,cf-fast-2", "cf-reason-1,cf-reason-2")
+
+	ctx := context.Background()
+
+	// Turn 0 (Fast): NVIDIA primary tries nv-fast-1 (429) -> falls back to Priority #2 nv-fast-2
+	if _, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-25 19:00", Timezone: "Asia/Kolkata", UserMessage: "remind me", DeepReasoning: false}); err != nil {
+		t.Fatalf("turn 0 failed: %v", err)
+	}
+	// Turn 1 (Fast): Round-Robin switches to Cloudflare Fast -> cf-fast-1
+	if _, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-25 19:00", Timezone: "Asia/Kolkata", UserMessage: "list reminders", DeepReasoning: false}); err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	// Turn 2 (Reasoning): Round-Robin switches to NVIDIA Reasoning -> nv-reason-1
+	if _, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-25 19:00", Timezone: "Asia/Kolkata", UserMessage: "Check split math?", DeepReasoning: true}); err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	// Turn 3 (Reasoning): Round-Robin switches to Cloudflare Reasoning -> tries cf-reason-1 (429) -> falls back to Priority #2 cf-reason-2
+	if _, err := client.Analyze(ctx, AIContextPayload{NowLocal: "2026-12-25 19:00", Timezone: "Asia/Kolkata", UserMessage: "Strategy advice?", DeepReasoning: true}); err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+
+	want := []string{
+		"nv:nv-fast-1",
+		"nv:nv-fast-2",
+		"cf:cf-fast-1",
+		"nv:nv-reason-1",
+		"cf:cf-reason-1",
+		"cf:cf-reason-2",
+	}
+	if strings.Join(seen, ",") != strings.Join(want, ",") {
+		t.Fatalf("expected tiered priority + round-robin sequence %v, got %v", want, seen)
+	}
+
+	// Verify LoadAssistantConfigFromEnv auto-populates verified tiers
+	t.Setenv("AI_PROVIDER", "round_robin")
+	t.Setenv("CF_ACCOUNT_ID", "acct-1")
+	t.Setenv("CF_API_TOKEN", "tok-1")
+	t.Setenv("CF_AI_FAST_MODEL", "")
+	t.Setenv("CF_AI_REASONING_MODEL", "")
+	t.Setenv("CUSTOM_AI_URL", "https://integrate.api.nvidia.com/v1/chat/completions")
+	t.Setenv("CUSTOM_AI_FAST_MODEL", "")
+	t.Setenv("CUSTOM_AI_REASONING_MODEL", "")
+	cfg := LoadAssistantConfigFromEnv()
+	if !strings.Contains(cfg.CloudflareFastModel, "@cf/qwen/qwen3.8-27b") || !strings.Contains(cfg.CloudflareReasoningModel, "@cf/openai/gpt-oss-120b") {
+		t.Fatalf("expected auto-populated Cloudflare tiers, got fast=%q reason=%q", cfg.CloudflareFastModel, cfg.CloudflareReasoningModel)
+	}
+	if !strings.Contains(cfg.CustomAIFastModel, "nemotron-3-nano-omni") || !strings.Contains(cfg.CustomAIReasoningModel, "nemotron-3.5-super-vl-120b") {
+		t.Fatalf("expected auto-populated NVIDIA tiers, got fast=%q reason=%q", cfg.CustomAIFastModel, cfg.CustomAIReasoningModel)
+	}
+}

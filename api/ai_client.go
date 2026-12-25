@@ -106,17 +106,21 @@ type AIClient struct {
 	groqRR               uint64
 	groqModel            string
 	groqBaseURL          string
-	customURL            string
-	customKeys           []string
-	customRR             uint64
-	customModels         []string
-	customModelRR        uint64
-	cloudflareURL        string
-	cloudflareKeys       []string
-	cloudflareRR         uint64
-	cloudflareModels     []string
-	cloudflareModelRR    uint64
-	loc                  *time.Location
+	customURL                 string
+	customKeys                []string
+	customRR                  uint64
+	customModels              []string
+	customFastModels          []string
+	customReasoningModels     []string
+	customModelRR             uint64
+	cloudflareURL             string
+	cloudflareKeys            []string
+	cloudflareRR              uint64
+	cloudflareModels          []string
+	cloudflareFastModels      []string
+	cloudflareReasoningModels []string
+	cloudflareModelRR         uint64
+	loc                       *time.Location
 }
 
 func parseAPIKeyList(values ...string) []string {
@@ -236,6 +240,11 @@ func (c *AIClient) ConfigureCustomOpenAI(endpointURL, apiKey, model string) {
 	c.customModels = parseAPIKeyList(model)
 }
 
+func (c *AIClient) SetCustomModelTiers(fastModels, reasoningModels string) {
+	c.customFastModels = parseAPIKeyList(fastModels)
+	c.customReasoningModels = parseAPIKeyList(reasoningModels)
+}
+
 func (c *AIClient) ConfigureCloudflare(accountID, apiToken, model, overrideURL string) {
 	endpoint := strings.TrimSpace(overrideURL)
 	acct := strings.TrimSpace(accountID)
@@ -243,11 +252,16 @@ func (c *AIClient) ConfigureCloudflare(accountID, apiToken, model, overrideURL s
 		endpoint = fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/ai/v1/chat/completions", acct)
 	}
 	if strings.TrimSpace(model) == "" {
-		model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+		model = "@cf/openai/gpt-oss-120b,@cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/qwen/qwen3.8-27b"
 	}
 	c.cloudflareURL = endpoint
 	c.cloudflareKeys = parseAPIKeyList(apiToken)
 	c.cloudflareModels = parseAPIKeyList(model)
+}
+
+func (c *AIClient) SetCloudflareModelTiers(fastModels, reasoningModels string) {
+	c.cloudflareFastModels = parseAPIKeyList(fastModels)
+	c.cloudflareReasoningModels = parseAPIKeyList(reasoningModels)
 }
 
 func (c *AIClient) providerOrder() []string {
@@ -286,8 +300,8 @@ func (c *AIClient) nextProviderOrder() []string {
 		hasCF := c.hasProvider("cloudflare")
 		if hasCustom && hasCF {
 			now := time.Now()
-			customDown := c.allModelsCooledDown("custom", c.customModels, now)
-			cfDown := c.allModelsCooledDown("cloudflare", c.cloudflareModels, now)
+			customDown := c.allModelsCooledDown("custom", appendUniqueModels(c.customModels, c.customFastModels, c.customReasoningModels), now)
+			cfDown := c.allModelsCooledDown("cloudflare", appendUniqueModels(c.cloudflareModels, c.cloudflareFastModels, c.cloudflareReasoningModels), now)
 			if customDown && !cfDown {
 				return c.appendFallbacks([]string{"cloudflare", "custom"})
 			}
@@ -336,6 +350,31 @@ func (c *AIClient) appendFallbacks(primary []string) []string {
 	return order
 }
 
+func appendUniqueModels(groups ...[]string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, grp := range groups {
+		for _, m := range grp {
+			m = strings.TrimSpace(m)
+			if m != "" && !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+func selectPoolModels(deepReasoning bool, generalModels, fastModels, reasoningModels []string) ([]string, bool) {
+	if deepReasoning && len(reasoningModels) > 0 {
+		return appendUniqueModels(reasoningModels, generalModels, fastModels), true
+	}
+	if !deepReasoning && len(fastModels) > 0 {
+		return appendUniqueModels(fastModels, generalModels, reasoningModels), true
+	}
+	return appendUniqueModels(generalModels, fastModels, reasoningModels), false
+}
+
 func (c *AIClient) hasProvider(p string) bool {
 	switch p {
 	case "ollama":
@@ -347,9 +386,9 @@ func (c *AIClient) hasProvider(p string) bool {
 	case "groq":
 		return len(c.groqKeys) > 0
 	case "custom":
-		return c.customURL != "" && len(c.customModels) > 0
+		return c.customURL != "" && (len(c.customModels) > 0 || len(c.customFastModels) > 0 || len(c.customReasoningModels) > 0)
 	case "cloudflare":
-		return c.cloudflareURL != "" && len(c.cloudflareKeys) > 0 && len(c.cloudflareModels) > 0
+		return c.cloudflareURL != "" && len(c.cloudflareKeys) > 0 && (len(c.cloudflareModels) > 0 || len(c.cloudflareFastModels) > 0 || len(c.cloudflareReasoningModels) > 0)
 	default:
 		return false
 	}
@@ -396,9 +435,9 @@ func (c *AIClient) callProviderJSON(ctx context.Context, deepReasoning bool, sys
 		case "groq":
 			raw, err = c.callGroqRoundRobin(ctx, systemPrompt, userPrompt)
 		case "custom":
-			raw, err = c.callCustomRoundRobin(ctx, systemPrompt, userPrompt)
+			raw, err = c.callCustomRoundRobin(ctx, deepReasoning, systemPrompt, userPrompt)
 		case "cloudflare":
-			raw, err = c.callCloudflareRoundRobin(ctx, systemPrompt, userPrompt)
+			raw, err = c.callCloudflareRoundRobin(ctx, deepReasoning, systemPrompt, userPrompt)
 		}
 		if err == nil {
 			return raw, nil
@@ -739,18 +778,20 @@ func (c *AIClient) callOpenRouterRoundRobin(ctx context.Context, systemPrompt, u
 	return "", lastErr
 }
 
-func (c *AIClient) callCustomRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	return c.callOpenAIPoolRoundRobin(ctx, "custom", c.customURL, c.customKeys, c.customModels, &c.customModelRR, &c.customRR, systemPrompt, userPrompt)
+func (c *AIClient) callCustomRoundRobin(ctx context.Context, deepReasoning bool, systemPrompt, userPrompt string) (string, error) {
+	models, priorityOrdered := selectPoolModels(deepReasoning, c.customModels, c.customFastModels, c.customReasoningModels)
+	return c.callOpenAIPoolRoundRobin(ctx, "custom", c.customURL, c.customKeys, models, priorityOrdered, &c.customModelRR, &c.customRR, systemPrompt, userPrompt)
 }
 
-func (c *AIClient) callCloudflareRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+func (c *AIClient) callCloudflareRoundRobin(ctx context.Context, deepReasoning bool, systemPrompt, userPrompt string) (string, error) {
 	if len(c.cloudflareKeys) == 0 {
 		return "", errors.New("no Cloudflare API token configured")
 	}
-	return c.callOpenAIPoolRoundRobin(ctx, "cloudflare", c.cloudflareURL, c.cloudflareKeys, c.cloudflareModels, &c.cloudflareModelRR, &c.cloudflareRR, systemPrompt, userPrompt)
+	models, priorityOrdered := selectPoolModels(deepReasoning, c.cloudflareModels, c.cloudflareFastModels, c.cloudflareReasoningModels)
+	return c.callOpenAIPoolRoundRobin(ctx, "cloudflare", c.cloudflareURL, c.cloudflareKeys, models, priorityOrdered, &c.cloudflareModelRR, &c.cloudflareRR, systemPrompt, userPrompt)
 }
 
-func (c *AIClient) callOpenAIPoolRoundRobin(ctx context.Context, namespace, endpointURL string, poolKeys, models []string, modelRR, keyRR *uint64, systemPrompt, userPrompt string) (string, error) {
+func (c *AIClient) callOpenAIPoolRoundRobin(ctx context.Context, namespace, endpointURL string, poolKeys, models []string, priorityOrdered bool, modelRR, keyRR *uint64, systemPrompt, userPrompt string) (string, error) {
 	nm := len(models)
 	if nm == 0 || endpointURL == "" {
 		return "", fmt.Errorf("no %s AI URL/models configured", namespace)
@@ -762,7 +803,10 @@ func (c *AIClient) callOpenAIPoolRoundRobin(ctx context.Context, namespace, endp
 	}
 	nk := len(keys)
 	now := time.Now()
-	startModel := int((atomic.AddUint64(modelRR, 1) - 1) % uint64(nm))
+	startModel := 0
+	if !priorityOrdered {
+		startModel = int((atomic.AddUint64(modelRR, 1) - 1) % uint64(nm))
+	}
 	startKey := int((atomic.AddUint64(keyRR, 1) - 1) % uint64(nk))
 
 	var lastErr error
