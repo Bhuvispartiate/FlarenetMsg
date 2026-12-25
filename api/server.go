@@ -732,16 +732,17 @@ func buildHealthHandler(startTime time.Time, im *InstanceManager, assistant *Ass
 		}
 		if assistant != nil && assistant.ai != nil {
 			aiInfo = gin.H{
-				"configured":             assistant.ai.IsConfigured(),
-				"provider_order":         assistant.ai.providerOrder(),
-				"gemini_keys":            assistant.ai.GeminiKeyCount(),
-				"gemini_model":           assistant.ai.geminiModel,
-				"gemini_reasoning_model": assistant.ai.GeminiReasoningModel(),
-				"gemini_fallbacks":       assistant.ai.geminiFallbackModels,
-				"openrouter_keys":        len(assistant.ai.openrouterKeys),
-				"groq_keys":              len(assistant.ai.groqKeys),
-				"custom_ai":              assistant.ai.customURL != "" && len(assistant.ai.customModels) > 0,
-				"custom_models":          assistant.ai.customModels,
+				"configured":        assistant.ai.IsConfigured(),
+				"provider_mode":     assistant.ai.provider,
+				"provider_order":    assistant.ai.providerOrder(),
+				"gemini_disabled":   assistant.ai.disableGemini,
+				"gemini_keys":       assistant.ai.GeminiKeyCount(),
+				"openrouter_keys":   len(assistant.ai.openrouterKeys),
+				"groq_keys":         len(assistant.ai.groqKeys),
+				"custom_ai":         assistant.ai.hasProvider("custom"),
+				"custom_models":     assistant.ai.customModels,
+				"cloudflare_ai":     assistant.ai.hasProvider("cloudflare"),
+				"cloudflare_models": assistant.ai.cloudflareModels,
 			}
 		}
 

@@ -36,9 +36,10 @@ type AssistantConfig struct {
 	SystemPersona      string
 	SkillFile          string
 	Debounce           time.Duration
-	AIProvider         string
-	OllamaURL          string
-	OllamaModel        string
+	AIProvider           string
+	DisableGemini        bool
+	OllamaURL            string
+	OllamaModel          string
 	GeminiAPIKeys        []string
 	GeminiModel          string
 	GeminiReasoningModel string
@@ -50,6 +51,10 @@ type AssistantConfig struct {
 	CustomAIURL          string
 	CustomAIKey          string
 	CustomAIModel        string
+	CloudflareAccountID  string
+	CloudflareAPIURL     string
+	CloudflareAPIToken   string
+	CloudflareAIModel    string
 }
 
 func LoadAssistantConfigFromEnv() AssistantConfig {
@@ -96,6 +101,25 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 		fallbackModels = []string{"gemini-3.1-flash-lite", "gemini-flash-lite-latest"}
 	}
 
+	aiProvider := strings.TrimSpace(os.Getenv("AI_PROVIDER"))
+	disableGeminiRaw := strings.TrimSpace(os.Getenv("DISABLE_GEMINI"))
+	disableGemini := strings.EqualFold(disableGeminiRaw, "true")
+	if disableGeminiRaw == "" {
+		switch strings.ToLower(aiProvider) {
+		case "round_robin", "roundrobin", "rr", "nvidia_cloudflare", "cloudflare_nvidia", "nvidia", "cloudflare", "cf":
+			disableGemini = true
+		}
+	}
+
+	cfModel := strings.TrimSpace(os.Getenv("CF_AI_MODELS"))
+	if cfModel == "" {
+		cfModel = strings.TrimSpace(os.Getenv("CF_AI_MODEL"))
+	}
+	cfToken := strings.TrimSpace(os.Getenv("CF_API_TOKENS"))
+	if cfToken == "" {
+		cfToken = strings.TrimSpace(os.Getenv("CF_API_TOKEN"))
+	}
+
 	return AssistantConfig{
 		AllowedPhones:        allowedList,
 		AllowedSet:           allowedSet,
@@ -109,7 +133,8 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 		SystemPersona:        strings.TrimSpace(os.Getenv("ASSISTANT_SYSTEM_PROMPT")),
 		SkillFile:            strings.TrimSpace(os.Getenv("ASSISTANT_SKILL_FILE")),
 		Debounce:             debounce,
-		AIProvider:           strings.TrimSpace(os.Getenv("AI_PROVIDER")),
+		AIProvider:           aiProvider,
+		DisableGemini:        disableGemini,
 		OllamaURL:            strings.TrimSpace(os.Getenv("OLLAMA_URL")),
 		OllamaModel:          strings.TrimSpace(os.Getenv("OLLAMA_MODEL")),
 		GeminiAPIKeys:        parseAPIKeyList(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY")),
@@ -123,6 +148,10 @@ func LoadAssistantConfigFromEnv() AssistantConfig {
 		CustomAIURL:          strings.TrimSpace(os.Getenv("CUSTOM_AI_URL")),
 		CustomAIKey:          strings.TrimSpace(os.Getenv("CUSTOM_AI_KEY")),
 		CustomAIModel:        strings.TrimSpace(os.Getenv("CUSTOM_AI_MODEL")),
+		CloudflareAccountID:  strings.TrimSpace(os.Getenv("CF_ACCOUNT_ID")),
+		CloudflareAPIURL:     strings.TrimSpace(os.Getenv("CF_AI_URL")),
+		CloudflareAPIToken:   cfToken,
+		CloudflareAIModel:    cfModel,
 	}
 }
 
@@ -196,6 +225,9 @@ func (a *AssistantService) SetTeam(t *TeamStore) {
 
 func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg AssistantConfig) *AssistantService {
 	ai := NewAIClient(cfg.AIProvider, cfg.OllamaURL, cfg.OllamaModel, cfg.GeminiAPIKeys, cfg.GeminiModel, "", cfg.GroqModel, cfg.Location)
+	if cfg.DisableGemini {
+		ai.SetDisableGemini(true)
+	}
 	if cfg.GeminiReasoningModel != "" {
 		ai.SetGeminiReasoningModel(cfg.GeminiReasoningModel)
 	}
@@ -211,6 +243,9 @@ func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg Assista
 	if cfg.CustomAIURL != "" && cfg.CustomAIModel != "" {
 		ai.ConfigureCustomOpenAI(cfg.CustomAIURL, cfg.CustomAIKey, cfg.CustomAIModel)
 	}
+	if cfg.CloudflareAPIToken != "" && (cfg.CloudflareAccountID != "" || cfg.CloudflareAPIURL != "") {
+		ai.ConfigureCloudflare(cfg.CloudflareAccountID, cfg.CloudflareAPIToken, cfg.CloudflareAIModel, cfg.CloudflareAPIURL)
+	}
 	if len(cfg.AllowedPhones) == 0 {
 		fmt.Println("[AI] WARN: ALLOWED_SENDER_PHONES is empty — incoming messages will not trigger AI replies.")
 	} else {
@@ -218,10 +253,10 @@ func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg Assista
 			len(cfg.AllowedPhones), cfg.TimezoneName, cfg.BriefingHour, cfg.BriefingMinute)
 	}
 	if !ai.IsConfigured() {
-		fmt.Println("[AI] WARN: No GEMINI_API_KEYS, OPENROUTER_API_KEY, GROQ_API_KEY, CUSTOM_AI_URL, or OLLAMA_URL configured yet.")
+		fmt.Println("[AI] WARN: No CUSTOM_AI_URL/KEY, CF_ACCOUNT_ID/CF_API_TOKEN, OPENROUTER_API_KEY, GROQ_API_KEY, or OLLAMA_URL configured yet.")
 	} else {
-		fmt.Printf("[AI] Provider order: %v (gemini_keys=%d, fast_model=%s, reasoning_model=%s, openrouter_keys=%d, groq_keys=%d, ollama=%s)\n",
-			ai.providerOrder(), ai.GeminiKeyCount(), cfg.GeminiModel, cfg.GeminiReasoningModel, len(cfg.OpenRouterKeys), len(cfg.GroqAPIKeys), cfg.OllamaModel)
+		fmt.Printf("[AI] Provider order: %v (gemini_disabled=%v, custom_models=%v, cloudflare_models=%v, openrouter_keys=%d, groq_keys=%d, ollama=%s)\n",
+			ai.providerOrder(), ai.disableGemini, ai.customModels, ai.cloudflareModels, len(cfg.OpenRouterKeys), len(cfg.GroqAPIKeys), cfg.OllamaModel)
 	}
 
 	svc := &AssistantService{

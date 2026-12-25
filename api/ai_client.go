@@ -84,7 +84,9 @@ type AIContextPayload struct {
 
 type AIClient struct {
 	httpClient           *http.Client
-	provider             string // auto, gemini, openrouter, groq, custom, ollama
+	provider             string // auto, round_robin, custom, cloudflare, gemini, openrouter, groq, ollama
+	providerRR           uint64
+	disableGemini        bool
 	ollamaURL            string
 	ollamaModel          string
 	geminiKeys           []string
@@ -108,6 +110,11 @@ type AIClient struct {
 	customRR             uint64
 	customModels         []string
 	customModelRR        uint64
+	cloudflareURL        string
+	cloudflareKeys       []string
+	cloudflareRR         uint64
+	cloudflareModels     []string
+	cloudflareModelRR    uint64
 	loc                  *time.Location
 }
 
@@ -169,7 +176,16 @@ func NewAIClient(provider, ollamaURL, ollamaModel string, geminiKeys []string, g
 }
 
 func (c *AIClient) IsConfigured() bool {
-	return c.ollamaURL != "" || len(c.geminiKeys) > 0 || len(c.openrouterKeys) > 0 || len(c.groqKeys) > 0 || (c.customURL != "" && len(c.customModels) > 0)
+	for _, p := range []string{"custom", "cloudflare", "gemini", "openrouter", "groq", "ollama"} {
+		if c.hasProvider(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *AIClient) SetDisableGemini(disabled bool) {
+	c.disableGemini = disabled
 }
 
 func (c *AIClient) GeminiKeyCount() int {
@@ -219,6 +235,20 @@ func (c *AIClient) ConfigureCustomOpenAI(endpointURL, apiKey, model string) {
 	c.customModels = parseAPIKeyList(model)
 }
 
+func (c *AIClient) ConfigureCloudflare(accountID, apiToken, model, overrideURL string) {
+	endpoint := strings.TrimSpace(overrideURL)
+	acct := strings.TrimSpace(accountID)
+	if endpoint == "" && acct != "" {
+		endpoint = fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/ai/v1/chat/completions", acct)
+	}
+	if strings.TrimSpace(model) == "" {
+		model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+	}
+	c.cloudflareURL = endpoint
+	c.cloudflareKeys = parseAPIKeyList(apiToken)
+	c.cloudflareModels = parseAPIKeyList(model)
+}
+
 func (c *AIClient) providerOrder() []string {
 	switch c.provider {
 	case "ollama":
@@ -230,16 +260,61 @@ func (c *AIClient) providerOrder() []string {
 	case "groq":
 		return c.appendFallbacks([]string{"groq"})
 	case "custom", "nvidia":
-		return c.appendFallbacks([]string{"custom"})
-	default: // auto: prefer Gemini when keys exist, then OpenRouter/Groq/Custom/Ollama
+		return c.appendFallbacks([]string{"custom", "cloudflare"})
+	case "cloudflare", "cf":
+		return c.appendFallbacks([]string{"cloudflare", "custom"})
+	case "round_robin", "roundrobin", "rr", "nvidia_cloudflare", "cloudflare_nvidia":
+		return c.appendFallbacks([]string{"custom", "cloudflare"})
+	default: // auto: prefer Gemini when enabled and keys exist, then OpenRouter/Groq/Custom/Cloudflare/Ollama
 		var order []string
-		for _, p := range []string{"gemini", "openrouter", "groq", "custom", "ollama"} {
+		for _, p := range []string{"gemini", "openrouter", "groq", "custom", "cloudflare", "ollama"} {
 			if c.hasProvider(p) {
 				order = append(order, p)
 			}
 		}
 		return order
 	}
+}
+
+// nextProviderOrder selects the provider order for a single live AI call, alternating
+// between NVIDIA (custom) and Cloudflare Workers AI when round-robin mode is active.
+func (c *AIClient) nextProviderOrder() []string {
+	switch c.provider {
+	case "round_robin", "roundrobin", "rr", "nvidia_cloudflare", "cloudflare_nvidia":
+		hasCustom := c.hasProvider("custom")
+		hasCF := c.hasProvider("cloudflare")
+		if hasCustom && hasCF {
+			now := time.Now()
+			customDown := c.allModelsCooledDown("custom", c.customModels, now)
+			cfDown := c.allModelsCooledDown("cloudflare", c.cloudflareModels, now)
+			if customDown && !cfDown {
+				return c.appendFallbacks([]string{"cloudflare", "custom"})
+			}
+			if cfDown && !customDown {
+				return c.appendFallbacks([]string{"custom", "cloudflare"})
+			}
+			turn := atomic.AddUint64(&c.providerRR, 1) - 1
+			if turn%2 == 0 {
+				return c.appendFallbacks([]string{"custom", "cloudflare"})
+			}
+			return c.appendFallbacks([]string{"cloudflare", "custom"})
+		}
+		return c.providerOrder()
+	default:
+		return c.providerOrder()
+	}
+}
+
+func (c *AIClient) allModelsCooledDown(namespace string, models []string, now time.Time) bool {
+	if len(models) == 0 {
+		return true
+	}
+	for _, m := range models {
+		if !c.isKeyCooledDown(namespace, m, now) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *AIClient) appendFallbacks(primary []string) []string {
@@ -251,7 +326,7 @@ func (c *AIClient) appendFallbacks(primary []string) []string {
 			order = append(order, p)
 		}
 	}
-	for _, p := range []string{"gemini", "openrouter", "groq", "custom", "ollama"} {
+	for _, p := range []string{"custom", "cloudflare", "gemini", "openrouter", "groq", "ollama"} {
 		if c.hasProvider(p) && !seen[p] {
 			seen[p] = true
 			order = append(order, p)
@@ -265,13 +340,15 @@ func (c *AIClient) hasProvider(p string) bool {
 	case "ollama":
 		return c.ollamaURL != ""
 	case "gemini":
-		return len(c.geminiKeys) > 0
+		return !c.disableGemini && len(c.geminiKeys) > 0
 	case "openrouter":
 		return len(c.openrouterKeys) > 0
 	case "groq":
 		return len(c.groqKeys) > 0
 	case "custom":
 		return c.customURL != "" && len(c.customModels) > 0
+	case "cloudflare":
+		return c.cloudflareURL != "" && len(c.cloudflareKeys) > 0 && len(c.cloudflareModels) > 0
 	default:
 		return false
 	}
@@ -299,11 +376,11 @@ func (c *AIClient) AnalyzeJSON(ctx context.Context, systemPrompt, userPrompt str
 
 func (c *AIClient) callProviderJSON(ctx context.Context, deepReasoning bool, systemPrompt, userPrompt string) (string, error) {
 	if !c.IsConfigured() {
-		return "", errors.New("no AI provider configured (set GEMINI_API_KEYS, OPENROUTER_API_KEY, GROQ_API_KEY, CUSTOM_AI_URL, or OLLAMA_URL)")
+		return "", errors.New("no AI provider configured (set CUSTOM_AI_URL/KEY, CF_ACCOUNT_ID/CF_API_TOKEN, OPENROUTER_API_KEY, GROQ_API_KEY, or OLLAMA_URL)")
 	}
 
 	var lastErr error
-	for _, p := range c.providerOrder() {
+	for _, p := range c.nextProviderOrder() {
 		var raw string
 		var err error
 		switch p {
@@ -319,6 +396,8 @@ func (c *AIClient) callProviderJSON(ctx context.Context, deepReasoning bool, sys
 			raw, err = c.callGroqRoundRobin(ctx, systemPrompt, userPrompt)
 		case "custom":
 			raw, err = c.callCustomRoundRobin(ctx, systemPrompt, userPrompt)
+		case "cloudflare":
+			raw, err = c.callCloudflareRoundRobin(ctx, systemPrompt, userPrompt)
 		}
 		if err == nil {
 			return raw, nil
@@ -660,32 +739,43 @@ func (c *AIClient) callOpenRouterRoundRobin(ctx context.Context, systemPrompt, u
 }
 
 func (c *AIClient) callCustomRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	nm := len(c.customModels)
-	if nm == 0 || c.customURL == "" {
-		return "", errors.New("no custom AI URL/models configured")
+	return c.callOpenAIPoolRoundRobin(ctx, "custom", c.customURL, c.customKeys, c.customModels, &c.customModelRR, &c.customRR, systemPrompt, userPrompt)
+}
+
+func (c *AIClient) callCloudflareRoundRobin(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	if len(c.cloudflareKeys) == 0 {
+		return "", errors.New("no Cloudflare API token configured")
+	}
+	return c.callOpenAIPoolRoundRobin(ctx, "cloudflare", c.cloudflareURL, c.cloudflareKeys, c.cloudflareModels, &c.cloudflareModelRR, &c.cloudflareRR, systemPrompt, userPrompt)
+}
+
+func (c *AIClient) callOpenAIPoolRoundRobin(ctx context.Context, namespace, endpointURL string, poolKeys, models []string, modelRR, keyRR *uint64, systemPrompt, userPrompt string) (string, error) {
+	nm := len(models)
+	if nm == 0 || endpointURL == "" {
+		return "", fmt.Errorf("no %s AI URL/models configured", namespace)
 	}
 
-	keys := c.customKeys
+	keys := poolKeys
 	if len(keys) == 0 {
 		keys = []string{""}
 	}
 	nk := len(keys)
 	now := time.Now()
-	startModel := int((atomic.AddUint64(&c.customModelRR, 1) - 1) % uint64(nm))
-	startKey := int((atomic.AddUint64(&c.customRR, 1) - 1) % uint64(nk))
+	startModel := int((atomic.AddUint64(modelRR, 1) - 1) % uint64(nm))
+	startKey := int((atomic.AddUint64(keyRR, 1) - 1) % uint64(nk))
 
 	var lastErr error
 	attempted := 0
 	for mi := 0; mi < nm; mi++ {
-		model := c.customModels[(startModel+mi)%nm]
-		if c.isKeyCooledDown("custom", model, now) {
+		model := models[(startModel+mi)%nm]
+		if c.isKeyCooledDown(namespace, model, now) {
 			continue
 		}
 		attempted++
 		for ki := 0; ki < nk; ki++ {
 			key := keys[(startKey+ki)%nk]
 			callCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
-			resp, err := c.callOpenAICompat(callCtx, c.customURL, key, model, nil, systemPrompt, userPrompt, true)
+			resp, err := c.callOpenAICompat(callCtx, endpointURL, key, model, nil, systemPrompt, userPrompt, true)
 			cancel()
 			if err == nil {
 				return resp, nil
@@ -693,21 +783,21 @@ func (c *AIClient) callCustomRoundRobin(ctx context.Context, systemPrompt, userP
 			lastErr = err
 			errStr := err.Error()
 			if errors.Is(err, context.DeadlineExceeded) || strings.Contains(errStr, "HTTP 503") || strings.Contains(errStr, "HTTP 404") || strings.Contains(errStr, "HTTP 429") {
-				c.cooldownKey("custom", model, 5*time.Minute)
+				c.cooldownKey(namespace, model, 5*time.Minute)
 			}
-			fmt.Printf("[AI] Custom model %s failed (%v), rotating...\n", model, err)
+			fmt.Printf("[AI] %s model %s failed (%v), rotating...\n", namespace, model, err)
 			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return "", lastErr
 			}
 		}
 	}
 
-	// If all custom models were cooled down, probe the next model once anyway.
+	// If all models in this pool were cooled down, probe the next model once anyway.
 	if attempted == 0 {
-		model := c.customModels[startModel]
+		model := models[startModel]
 		key := keys[startKey]
 		callCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
-		resp, err := c.callOpenAICompat(callCtx, c.customURL, key, model, nil, systemPrompt, userPrompt, true)
+		resp, err := c.callOpenAICompat(callCtx, endpointURL, key, model, nil, systemPrompt, userPrompt, true)
 		cancel()
 		if err == nil {
 			return resp, nil
@@ -806,6 +896,18 @@ func (c *AIClient) callOpenAICompat(ctx context.Context, endpointURL, apiKey, mo
 
 func stripMarkdownJSON(raw string) string {
 	cleaned := strings.TrimSpace(raw)
+	for {
+		start := strings.Index(cleaned, "<think>")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(cleaned[start:], "</think>")
+		if end < 0 {
+			cleaned = strings.TrimSpace(cleaned[:start])
+			break
+		}
+		cleaned = strings.TrimSpace(cleaned[:start] + cleaned[start+end+len("</think>"):])
+	}
 	if strings.HasPrefix(cleaned, "```") {
 		cleaned = strings.TrimPrefix(cleaned, "```json")
 		cleaned = strings.TrimPrefix(cleaned, "```")

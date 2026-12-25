@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -177,5 +180,116 @@ func TestShiftRecentlyFiredReminderTargetsFiredNotUnrelated(t *testing.T) {
 	activeAfter, _ := aStore.ListActiveReminders(ctx, phone)
 	if len(activeAfter) != 2 {
 		t.Fatalf("expected #2 to be reactivated alongside #1 (2 active), got %d", len(activeAfter))
+	}
+}
+
+func TestCloudflareNvidiaRoundRobinAndDisableGemini(t *testing.T) {
+	var hits []string
+	var cfFailOnce bool
+
+	nvidiaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, "nvidia")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"choices": []map[string]interface{}{
+				{"message": map[string]string{"content": `<think>checking numbers</think>{"reply":"from-nvidia"}`}},
+			},
+		})
+	}))
+	defer nvidiaSrv.Close()
+
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer cf-secret-token" {
+			http.Error(w, "missing token", http.StatusUnauthorized)
+			return
+		}
+		if cfFailOnce {
+			cfFailOnce = false
+			http.Error(w, "cloudflare overloaded", http.StatusServiceUnavailable)
+			return
+		}
+		hits = append(hits, "cloudflare")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"choices": []map[string]interface{}{
+				{"message": map[string]string{"content": "```json\n{\"reply\":\"from-cloudflare\"}\n```"}},
+			},
+		})
+	}))
+	defer cfSrv.Close()
+
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, "gemini")
+		http.Error(w, "gemini should be disabled", http.StatusInternalServerError)
+	}))
+	defer geminiSrv.Close()
+
+	client := NewAIClient("round_robin", "", "", []string{"fake-gemini-key"}, "", "", "", time.UTC)
+	client.geminiBaseURL = geminiSrv.URL
+	client.SetDisableGemini(true)
+	client.ConfigureCustomOpenAI(nvidiaSrv.URL, "nv-key", "nvidia/test-model")
+	client.ConfigureCloudflare("acct-123", "cf-secret-token", "@cf/meta/llama-3.3-70b-instruct-fp8-fast", cfSrv.URL)
+
+	if client.hasProvider("gemini") {
+		t.Fatalf("expected gemini provider to be disabled")
+	}
+	if !client.hasProvider("cloudflare") || !client.hasProvider("custom") {
+		t.Fatalf("expected both custom (nvidia) and cloudflare providers enabled")
+	}
+
+	ctx := context.Background()
+	for i := 0; i < 4; i++ {
+		raw, err := client.AnalyzeJSON(ctx, "sys", "usr")
+		if err != nil {
+			t.Fatalf("turn %d failed: %v", i, err)
+		}
+		if i%2 == 0 && !strings.Contains(raw, "from-nvidia") {
+			t.Fatalf("turn %d expected nvidia response, got %s", i, raw)
+		}
+		if i%2 == 1 && !strings.Contains(raw, "from-cloudflare") {
+			t.Fatalf("turn %d expected cloudflare response, got %s", i, raw)
+		}
+	}
+
+	want := []string{"nvidia", "cloudflare", "nvidia", "cloudflare"}
+	if strings.Join(hits, ",") != strings.Join(want, ",") {
+		t.Fatalf("expected alternating hits %v, got %v", want, hits)
+	}
+
+	// Next turn (index 4 -> starts on nvidia, turn 5 -> starts on cloudflare and fails over to nvidia)
+	hits = nil
+	_, err := client.AnalyzeJSON(ctx, "sys", "usr")
+	if err != nil {
+		t.Fatalf("turn 4 failed: %v", err)
+	}
+	cfFailOnce = true
+	raw, err := client.AnalyzeJSON(ctx, "sys", "usr")
+	if err != nil || !strings.Contains(raw, "from-nvidia") {
+		t.Fatalf("expected failover from cloudflare to nvidia, got raw=%q err=%v", raw, err)
+	}
+	for _, h := range hits {
+		if h == "gemini" {
+			t.Fatalf("gemini was unexpectedly called while disabled: %v", hits)
+		}
+	}
+}
+
+func TestLoadAssistantConfigDisablesGeminiForRoundRobin(t *testing.T) {
+	t.Setenv("AI_PROVIDER", "round_robin")
+	t.Setenv("DISABLE_GEMINI", "")
+	t.Setenv("GEMINI_API_KEYS", "ignored-key")
+	t.Setenv("CF_ACCOUNT_ID", "acct-xyz")
+	t.Setenv("CF_API_TOKEN", "tok-xyz")
+	t.Setenv("CF_AI_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+	t.Setenv("CUSTOM_AI_URL", "https://integrate.api.nvidia.com/v1/chat/completions")
+	t.Setenv("CUSTOM_AI_KEY", "nv-xyz")
+	t.Setenv("CUSTOM_AI_MODEL", "nvidia/test")
+
+	cfg := LoadAssistantConfigFromEnv()
+	if !cfg.DisableGemini {
+		t.Fatalf("expected DisableGemini=true when AI_PROVIDER=round_robin")
+	}
+	if cfg.CloudflareAccountID != "acct-xyz" || cfg.CloudflareAPIToken != "tok-xyz" {
+		t.Fatalf("expected Cloudflare config loaded, got %+v", cfg)
 	}
 }
