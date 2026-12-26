@@ -674,7 +674,9 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	var companyIndex []Note
 	var unreadTeam []TeamMessage
 	var recentTeam []TeamMessage
+	var activeWatchers []TeamWatcher
 	var partnerActivity []PartnerTurnSummary
+	var teamLatestPulse []PartnerTurnSummary
 	var chatDirectory []ChatLabel
 	var recentInbox []InboxMessage
 	var pendingSends []PendingSend
@@ -682,9 +684,11 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	if a.team != nil {
 		unreadTeam, _ = a.team.ListUnreadFor(ctx, phone)
 		if !omitState {
+			activeWatchers, _ = a.team.ListWatchersForParticipant(ctx, phone, isOwner, 20)
 			if isOwner {
 				recentTeam, _ = a.team.ListRecentAll(ctx, 20)
 				partnerActivity, _ = a.store.GetRecentPartnerTurns(ctx, phone, 16)
+				teamLatestPulse, _ = a.store.GetLatestMessagePerPartner(ctx, phone)
 			} else {
 				recentTeam, _ = a.team.ListRecentFor(ctx, phone, 12)
 			}
@@ -786,6 +790,8 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		UnreadTeamMessages:   unreadTeam,
 		RecentTeamMessages:   recentTeam,
 		PartnerActivity:      partnerActivity,
+		TeamLatestPulse:      teamLatestPulse,
+		ActiveWatchers:       activeWatchers,
 		ChatDirectory:        chatDirectory,
 		RecentInbox:          recentInbox,
 		PendingSends:         pendingSends,
@@ -826,6 +832,9 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	allCompanyNotes = append(allCompanyNotes, mergedCompanyNotes...)
 	allCompanyNotes = append(allCompanyNotes, companyIndex...)
 	receipts := a.applyActionsWithContext(ctx, phone, nowLocal, reminders, recentFired, tasks, allNotes, allCompanyNotes, res.Actions)
+	if watchReceipts := a.ensureWatchersFromTurn(ctx, phone, nowLocal, userText, res.Actions); len(watchReceipts) > 0 {
+		receipts = append(receipts, watchReceipts...)
+	}
 	if a.team != nil && len(unreadTeam) > 0 {
 		var unreadIDs []int64
 		for _, um := range unreadTeam {
@@ -846,6 +855,9 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 	if err := a.store.AppendChatTurn(ctx, phone, userText, res.Reply); err != nil {
 		fmt.Printf("[AI] Chat history save warning: %v\n", err)
 	}
+
+	// Deterministically fire any waiting team reply watchers targeting this speaker.
+	a.triggerTeamWatchersOnReply(ctx, wm, phone, userText, res.Reply, nowLocal)
 
 	if _, err := wm.SendTextMessage(phone, finalReply); err != nil {
 		fmt.Printf("[AI] Failed to send reply to %s: %v\n", phone, err)
@@ -1671,6 +1683,33 @@ func (a *AssistantService) applyActionsWithContext(ctx context.Context, phone st
 					receipts = append(receipts, "⚠️ _Could not resolve recipient phone/JID — ask for the number first._")
 				}
 			}
+
+		case "watch_team_reply":
+			if wr := a.createWatchersForAction(ctx, phone, nowLocal, act); len(wr) > 0 {
+				receipts = append(receipts, wr...)
+			}
+
+		case "cancel_team_watcher", "resolve_team_watcher":
+			if a.team != nil {
+				status := strings.ToUpper(strings.TrimSpace(act.Status))
+				if status == "" {
+					status = "CANCELLED"
+				}
+				if act.ID > 0 {
+					if err := a.team.ResolveWatcher(ctx, act.ID, status); err == nil {
+						receipts = append(receipts, fmt.Sprintf("✓ _Closed watcher #watch-%d_", act.ID))
+					}
+				} else if tm := ResolveTeamMember(firstNonEmpty(act.TitleMatch, act.Title)); tm != nil {
+					if ws, err := a.team.ListWaitingWatchersForTarget(ctx, tm.Phone); err == nil {
+						for _, w := range ws {
+							if w.RequesterPhone == phone {
+								_ = a.team.ResolveWatcher(ctx, w.ID, status)
+								receipts = append(receipts, fmt.Sprintf("✓ _Closed watcher #watch-%d (%s)_", w.ID, tm.Name))
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	return receipts
@@ -1745,6 +1784,9 @@ func (a *AssistantService) schedulerTick(ctx context.Context) {
 	now := time.Now()
 	if a.store.HasDueReminderCached(now) {
 		a.dispatchDueReminders(ctx, now)
+	}
+	if a.team != nil && a.team.ShouldPollWatchers(now) {
+		a.checkTeamWatchers(ctx, now)
 	}
 	a.maybeSendDailyBriefing(ctx, now)
 }
@@ -2060,16 +2102,16 @@ func isCasualSocialMessage(text string) bool {
 }
 
 var (
-	reApproveSend = regexp.MustCompile(`^(?:approve(?:\s+send)?|yes\s+send|confirm(?:\s+send)?|send\s+it)(?:\s+#?(?:send-?)?(\d+))?$`)
-	reApproveID   = regexp.MustCompile(`^send\s+#?(?:send-?)?(\d+)$`)
-	reRejectSend  = regexp.MustCompile(`^(?:reject(?:\s+send)?|decline(?:\s+send)?|cancel\s+send|don'?t\s+send|no\s+send)(?:\s+#?(?:send-?)?(\d+))?$`)
-	reRejectID    = regexp.MustCompile(`^(?:reject|cancel)\s+#?(?:send-?)?(\d+)$`)
+	reApproveSend = regexp.MustCompile(`^(?:approve(?:\s+(?:send|watch))?|yess?|confirm(?:\s+(?:send|watch))?|send\s+it)(?:\s+#?(?:send-?|watch-?)?(\d+))?$`)
+	reApproveID   = regexp.MustCompile(`^(?:send|approve)\s+#?(?:send-?|watch-?)?(\d+)$`)
+	reRejectSend  = regexp.MustCompile(`^(?:reject(?:\s+(?:send|watch))?|decline(?:\s+(?:send|watch))?|cancel(?:\s+(?:send|watch))?|don'?t\s+send|no\s+send)(?:\s+#?(?:send-?|watch-?)?(\d+))?$`)
+	reRejectID    = regexp.MustCompile(`^(?:reject|cancel)\s+#?(?:send-?|watch-?)?(\d+)$`)
 )
 
 // tryHandlePendingSendApproval deterministically enforces mandatory user approval before
-// WingMan ever dispatches a proposed message to a third party or group.
+// WingMan ever dispatches a proposed message or watcher-triggered team broadcast.
 func (a *AssistantService) tryHandlePendingSendApproval(ctx context.Context, wm *WhatsAppManager, phone, text string) (string, bool) {
-	if a == nil || a.monitor == nil || a.monitor.store == nil {
+	if a == nil {
 		return "", false
 	}
 	cleaned := strings.TrimSpace(strings.ToLower(text))
@@ -2101,6 +2143,48 @@ func (a *AssistantService) tryHandlePendingSendApproval(ctx context.Context, wm 
 		return "", false
 	}
 
+	// 1. Check team_watchers waiting for requester approval (independent of Main Account Monitor).
+	if a.team != nil && (strings.Contains(cleaned, "watch") || id == 0 || !strings.Contains(cleaned, "send")) {
+		if w, err := a.team.GetLatestAwaitingApprovalWatcher(ctx, phone, id); err == nil && w != nil {
+			if isReject {
+				_ = a.team.ResolveWatcher(ctx, w.ID, "CANCELLED")
+				return fmt.Sprintf("✕ Cancelled pending team broadcast for *#watch-%d* (%s).", w.ID, w.Topic), true
+			}
+			targets := resolveTeamMembersFromQuery(firstNonEmpty(w.ForwardTo, "all"), phone)
+			if len(targets) == 0 {
+				return "⚠️ No valid team recipients configured for this watcher.", true
+			}
+			wingmanWM := a.findConnectedInstance()
+			if wingmanWM == nil && wm != nil && !wm.IsReadOnly() {
+				wingmanWM = wm
+			}
+			var sentNames []string
+			broadcastText := firstNonEmpty(w.DraftBroadcast, fmt.Sprintf("Update from %s (%s): %s", w.TargetName, w.Topic, w.ReplySnippet))
+			for _, tm := range targets {
+				_, _ = a.team.LeaveMessage(ctx, TeamMessage{
+					FromPhone: phone, FromName: w.RequesterName, FromRole: "Managing Director",
+					ToPhone: tm.Phone, ToName: tm.Name, ToRole: tm.Role,
+					Message: broadcastText, DeliverNow: true, Status: "UNREAD",
+				})
+				if wingmanWM != nil && !wingmanWM.IsReadOnly() {
+					if _, sendErr := wingmanWM.SendTextMessage(tm.Phone, broadcastText); sendErr == nil {
+						_ = a.store.AppendAssistantNotification(ctx, tm.Phone, broadcastText)
+						sentNames = append(sentNames, tm.Name)
+					}
+				}
+			}
+			_ = a.team.ResolveWatcher(ctx, w.ID, "COMPLETED")
+			if len(sentNames) > 0 {
+				return fmt.Sprintf("✓ Broadcast approved (*#watch-%d*) — sent to *%s*.", w.ID, strings.Join(sentNames, ", ")), true
+			}
+			return fmt.Sprintf("✓ Approved *#watch-%d* (queued for team delivery).", w.ID), true
+		}
+	}
+
+	if a.monitor == nil || a.monitor.store == nil || collapseTrailingRepeats(cleaned) == "yes" {
+		return "", false
+	}
+
 	ps, err := a.monitor.store.GetPendingSendByID(ctx, phone, id)
 	if err != nil {
 		return "⚠️ Could not check pending approvals right now.", true
@@ -2124,6 +2208,272 @@ func (a *AssistantService) tryHandlePendingSendApproval(ctx context.Context, wm 
 	}
 	_ = a.monitor.store.ResolvePendingSend(ctx, ps.ID, "SENT", msgID)
 	return fmt.Sprintf("✓ Sent via *WingMan* to *%s* (%s) — *#send-%d*.", ps.RecipientLabel, ps.Target, ps.ID), true
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func matchesReplyWatchIntent(text string) bool {
+	u := strings.ToLower(strings.TrimSpace(text))
+	if u == "" {
+		return false
+	}
+	cues := []string{
+		"ping me", "let me know", "notify me", "tell me when", "tell me after",
+		"update me when", "update me after", "once they reply", "after their reply",
+		"when they reply", "whenever ", "if they reply", "alert me when",
+	}
+	for _, cue := range cues {
+		if strings.Contains(u, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *AssistantService) createWatchersForAction(ctx context.Context, requesterPhone string, nowLocal time.Time, act AIAction) []string {
+	if a.team == nil {
+		return nil
+	}
+	reqName := "Bhuvanesh H"
+	if rm := ResolveTeamMember(requesterPhone); rm != nil {
+		reqName = rm.Name
+	}
+	query := firstNonEmpty(act.TitleMatch, act.Phone, act.Title)
+	targets := resolveTeamMembersFromQuery(query, requesterPhone)
+	if len(targets) == 0 {
+		if recent, err := a.team.ListRecentOutreachTargets(ctx, requesterPhone, time.Now().UTC().Add(-60*time.Minute)); err == nil {
+			seen := map[string]bool{}
+			for _, m := range recent {
+				if !seen[m.ToPhone] && m.ToPhone != requesterPhone {
+					if tm := ResolveTeamMember(m.ToPhone); tm != nil {
+						seen[tm.Phone] = true
+						targets = append(targets, *tm)
+					}
+				}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	reqApproval := false
+	if act.RequireApproval != nil {
+		reqApproval = *act.RequireApproval
+	} else if strings.EqualFold(strings.TrimSpace(act.Status), "REQUIRE_APPROVAL") {
+		reqApproval = true
+	}
+	forwardTo := strings.TrimSpace(act.ForwardTo)
+	actionMode := "NOTIFY"
+	if forwardTo != "" {
+		if reqApproval {
+			actionMode = "NOTIFY_AND_QUEUE_FORWARD"
+		} else {
+			actionMode = "AUTO_FORWARD"
+		}
+	}
+
+	nudgeMins := act.Minutes
+	if nudgeMins <= 0 {
+		nudgeMins = 120
+	}
+	nudgeAt := nowLocal.Add(time.Duration(nudgeMins) * time.Minute)
+	topic := firstNonEmpty(act.Title, act.Content, "Team reply follow-up")
+
+	var receipts []string
+	outreachMap := map[string]time.Time{}
+	if recent, err := a.team.ListRecentOutreachTargets(ctx, requesterPhone, time.Now().UTC().Add(-4*time.Hour)); err == nil {
+		for _, m := range recent {
+			if _, ok := outreachMap[m.ToPhone]; !ok && !m.CreatedAt.IsZero() {
+				outreachMap[m.ToPhone] = m.CreatedAt
+			}
+		}
+	}
+
+	for _, tm := range targets {
+		since, hasOutreach := outreachMap[tm.Phone]
+		if !hasOutreach {
+			since = time.Now().UTC().Add(-2 * time.Hour)
+		}
+		if latest, err := a.store.GetLatestUserMessageSince(ctx, tm.Phone, since); err == nil && latest != nil {
+			wID, wErr := a.team.CreateWatcher(ctx, TeamWatcher{
+				RequesterPhone: requesterPhone, RequesterName: reqName,
+				TargetPhone: tm.Phone, TargetName: tm.Name,
+				Topic: topic, ActionOnReply: actionMode,
+				ForwardTo: forwardTo, RequireApproval: reqApproval,
+			})
+			if wErr == nil {
+				status := "TRIGGERED"
+				var draft string
+				if actionMode == "NOTIFY_AND_QUEUE_FORWARD" {
+					status = "AWAITING_APPROVAL"
+					draft = fmt.Sprintf("Update from %s (%s): %s", tm.Name, topic, latest.Content)
+				}
+				_ = a.team.TriggerWatcher(ctx, wID, status, latest.Content, draft)
+			}
+			receipts = append(receipts, fmt.Sprintf("🔔 *Already replied (%s, %s):* %q", tm.Name, latest.CreatedAt.In(a.cfg.Location).Format("3:04 PM"), latest.Content))
+			continue
+		}
+
+		id, err := a.team.CreateWatcher(ctx, TeamWatcher{
+			RequesterPhone: requesterPhone, RequesterName: reqName,
+			TargetPhone: tm.Phone, TargetName: tm.Name,
+			Topic: topic, ActionOnReply: actionMode,
+			ForwardTo: forwardTo, RequireApproval: reqApproval,
+			NextNudgeAt: &nudgeAt,
+		})
+		if err == nil {
+			receipts = append(receipts, fmt.Sprintf("👁️ _Watching reply from *%s* (#watch-%d)_", tm.Name, id))
+		}
+	}
+	return receipts
+}
+
+func (a *AssistantService) ensureWatchersFromTurn(ctx context.Context, phone string, nowLocal time.Time, userText string, actions []AIAction) []string {
+	if a.team == nil {
+		return nil
+	}
+	for _, act := range actions {
+		if act.Type == "watch_team_reply" {
+			return nil
+		}
+	}
+	if !matchesReplyWatchIntent(userText) {
+		return nil
+	}
+	var matchedNames []string
+	for _, tm := range resolveTeamMembersFromQuery(userText, phone) {
+		matchedNames = append(matchedNames, tm.Name)
+	}
+	reqApp := strings.Contains(strings.ToLower(userText), "approv")
+	return a.createWatchersForAction(ctx, phone, nowLocal, AIAction{
+		Type:            "watch_team_reply",
+		TitleMatch:      strings.Join(matchedNames, ","),
+		Title:           "Reply follow-up",
+		RequireApproval: &reqApp,
+	})
+}
+
+func (a *AssistantService) triggerTeamWatchersOnReply(ctx context.Context, wm *WhatsAppManager, speakerPhone, userText, assistantReply string, nowLocal time.Time) {
+	if a.team == nil {
+		return
+	}
+	watchers, err := a.team.ListWaitingWatchersForTarget(ctx, speakerPhone)
+	if err != nil || len(watchers) == 0 {
+		return
+	}
+	speaker := ResolveTeamMember(speakerPhone)
+	speakerName := speakerPhone
+	speakerRole := "Flarenet Team"
+	if speaker != nil {
+		speakerName = speaker.Name
+		speakerRole = speaker.Role
+	}
+
+	wingmanWM := a.findConnectedInstance()
+	if wingmanWM == nil && wm != nil && !wm.IsReadOnly() {
+		wingmanWM = wm
+	}
+
+	for _, w := range watchers {
+		if w.RequesterPhone == "" || w.RequesterPhone == speakerPhone {
+			continue
+		}
+		var alert strings.Builder
+		fmt.Fprintf(&alert, "🔔 *Reply from %s* (%s)", speakerName, speakerRole)
+		if w.Topic != "" && w.Topic != "Reply follow-up" {
+			fmt.Fprintf(&alert, " — _%s_", w.Topic)
+		}
+		fmt.Fprintf(&alert, ":\n\"%s\"", strings.TrimSpace(userText))
+
+		newStatus := "TRIGGERED"
+		var draft string
+
+		switch w.ActionOnReply {
+		case "AUTO_FORWARD":
+			targets := resolveTeamMembersFromQuery(firstNonEmpty(w.ForwardTo, "all"), w.RequesterPhone)
+			draft = fmt.Sprintf("Update from %s (%s): %s", speakerName, firstNonEmpty(w.Topic, "Status"), strings.TrimSpace(userText))
+			var forwarded []string
+			for _, tm := range targets {
+				if tm.Phone == speakerPhone {
+					continue
+				}
+				_, _ = a.team.LeaveMessage(ctx, TeamMessage{
+					FromPhone: w.RequesterPhone, FromName: w.RequesterName, FromRole: "Managing Director",
+					ToPhone: tm.Phone, ToName: tm.Name, ToRole: tm.Role,
+					Message: draft, DeliverNow: true, Status: "UNREAD",
+				})
+				if wingmanWM != nil && !wingmanWM.IsReadOnly() {
+					if _, sErr := wingmanWM.SendTextMessage(tm.Phone, draft); sErr == nil {
+						_ = a.store.AppendAssistantNotification(ctx, tm.Phone, draft)
+						forwarded = append(forwarded, tm.Name)
+					}
+				}
+			}
+			newStatus = "COMPLETED"
+			if len(forwarded) > 0 {
+				fmt.Fprintf(&alert, "\n\n✅ Auto-forwarded to *%s*.", strings.Join(forwarded, ", "))
+			}
+
+		case "NOTIFY_AND_QUEUE_FORWARD":
+			newStatus = "AWAITING_APPROVAL"
+			draft = fmt.Sprintf("Update from %s (%s): %s", speakerName, firstNonEmpty(w.Topic, "Confirmation"), strings.TrimSpace(userText))
+			fmt.Fprintf(&alert, "\n\n📤 *Ready to notify team (#watch-%d):*\n\"%s\"\nReply *yes* (or *approve #watch-%d*) to send, or *cancel #watch-%d*.",
+				w.ID, draft, w.ID, w.ID)
+		}
+
+		_ = a.team.TriggerWatcher(ctx, w.ID, newStatus, userText, draft)
+
+		alertText := alert.String()
+		if wingmanWM != nil && !wingmanWM.IsReadOnly() {
+			if _, sendErr := wingmanWM.SendTextMessage(w.RequesterPhone, alertText); sendErr != nil {
+				fmt.Printf("[AI] Failed to push watcher alert #watch-%d to %s: %v\n", w.ID, w.RequesterPhone, sendErr)
+			}
+		}
+		_ = a.store.AppendAssistantNotification(ctx, w.RequesterPhone, alertText)
+		fmt.Printf("[AI] Triggered watcher #watch-%d (%s replied -> notified %s)\n", w.ID, speakerName, w.RequesterName)
+	}
+}
+
+func (a *AssistantService) checkTeamWatchers(ctx context.Context, now time.Time) {
+	if a.team == nil {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	due, err := a.team.ListDueWatcherNudges(qCtx, now)
+	if err != nil || len(due) == 0 {
+		return
+	}
+	wm := a.findConnectedInstance()
+	for _, w := range due {
+		locNow := now.In(a.cfg.Location)
+		if locNow.Hour() < 9 || locNow.Hour() >= 22 {
+			nextDaytime := time.Date(locNow.Year(), locNow.Month(), locNow.Day(), 9, 0, 0, 0, a.cfg.Location)
+			if locNow.Hour() >= 22 {
+				nextDaytime = nextDaytime.Add(24 * time.Hour)
+			}
+			_ = a.team.AdvanceWatcherNudge(qCtx, w.ID, &nextDaytime)
+			continue
+		}
+		msg := fmt.Sprintf("⏳ *Waiting-For Check (#watch-%d):* *%s* hasn't replied yet regarding _%s_ (requested %s). Want me to send him a gentle nudge?",
+			w.ID, w.TargetName, w.Topic, w.CreatedAt.In(a.cfg.Location).Format("3:04 PM"))
+		if wm != nil && !wm.IsReadOnly() {
+			if _, err := wm.SendTextMessage(w.RequesterPhone, msg); err != nil {
+				continue
+			}
+		}
+		_ = a.store.AppendAssistantNotification(qCtx, w.RequesterPhone, msg)
+		_ = a.team.AdvanceWatcherNudge(qCtx, w.ID, nil)
+	}
 }
 
 // requiresDeepReasoning acts as a fast local System-1 router:

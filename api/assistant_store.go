@@ -552,6 +552,65 @@ func (s *AssistantStore) ClearChatHistory(ctx context.Context, phone string) err
 	return err
 }
 
+// GetLatestUserMessageSince returns the latest incoming user message from phone at or after since.
+func (s *AssistantStore) GetLatestUserMessageSince(ctx context.Context, phone string, since time.Time) (*ChatMessage, error) {
+	var m ChatMessage
+	err := s.db.QueryRowContext(ctx,
+		`SELECT role, content, created_at FROM ai_chat_history
+		 WHERE sender_phone = $1 AND role = 'user'
+		 ORDER BY id DESC LIMIT 1`,
+		phone,
+	).Scan(&m.Role, &m.Content, &m.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !since.IsZero() && !m.CreatedAt.IsZero() && m.CreatedAt.UTC().Before(since.UTC().Add(-2*time.Second)) {
+		return nil, nil
+	}
+	return &m, nil
+}
+
+// GetLatestMessagePerPartner returns the most recent incoming user message from each Flarenet partner.
+func (s *AssistantStore) GetLatestMessagePerPartner(ctx context.Context, excludePhone string) ([]PartnerTurnSummary, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT sender_phone, role, content, created_at FROM ai_chat_history
+		 WHERE sender_phone != $1 AND role = 'user'
+		 ORDER BY id DESC LIMIT 60`,
+		excludePhone,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seen := make(map[string]bool)
+	var out []PartnerTurnSummary
+	for rows.Next() {
+		var sp, role, content string
+		var ts time.Time
+		if err := rows.Scan(&sp, &role, &content, &ts); err != nil {
+			continue
+		}
+		tm := ResolveTeamMember(sp)
+		if tm == nil || seen[tm.Phone] {
+			continue
+		}
+		seen[tm.Phone] = true
+		out = append(out, PartnerTurnSummary{
+			PartnerPhone: tm.Phone,
+			PartnerName:  tm.Name,
+			PartnerRole:  tm.Role,
+			Role:         role,
+			Content:      content,
+			CreatedAt:    ts,
+		})
+	}
+	return out, rows.Err()
+}
+
 type CreateScheduleParams struct {
 	Phone        string
 	Title        string

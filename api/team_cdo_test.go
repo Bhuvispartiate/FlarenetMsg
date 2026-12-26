@@ -437,3 +437,106 @@ func TestUseCaseTieredPriorityAndRoundRobin(t *testing.T) {
 		t.Fatalf("expected auto-populated NVIDIA tiers, got fast=%q reason=%q", cfg.CustomAIFastModel, cfg.CustomAIReasoningModel)
 	}
 }
+
+func TestTeamWatchersAutoTriggerApprovalAndRetroactiveCatch(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_watchers.db")
+	im, err := NewInstanceManager("sqlite://" + dbPath)
+	if err != nil {
+		t.Fatalf("NewInstanceManager failed: %v", err)
+	}
+	defer func() {
+		_ = im.container.Close()
+		_ = im.db.Close()
+	}()
+
+	aStore, err := NewAssistantStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewAssistantStore failed: %v", err)
+	}
+	tStore, err := NewTeamStore(im.db, im.isSQLite)
+	if err != nil {
+		t.Fatalf("NewTeamStore failed: %v", err)
+	}
+
+	cfg := LoadAssistantConfigFromEnv()
+	svc := NewAssistantService(im, aStore, cfg)
+	svc.SetTeam(tStore)
+
+	ctx := context.Background()
+	loc := time.FixedZone("IST", 5*3600+30*60)
+	nowLocal := time.Date(2026, 12, 26, 20, 30, 0, 0, loc)
+	bhuvi := "919360406137"
+	aswath := "917094925601"
+	tharun := "919042923927"
+	vishal := "916382932327"
+
+	// 1. Bhuvi sends outreach to Aswath & Tharun, then says "Ping me after their reply" without explicit AI action.
+	_, _ = tStore.LeaveMessage(ctx, TeamMessage{
+		FromPhone: bhuvi, FromName: "Bhuvanesh H", FromRole: "Managing Director",
+		ToPhone: aswath, ToName: "Aswath S", ToRole: "Director of Operations",
+		Message: "What are you currently working on?", Status: "DELIVERED",
+	})
+	_, _ = tStore.LeaveMessage(ctx, TeamMessage{
+		FromPhone: bhuvi, FromName: "Bhuvanesh H", FromRole: "Managing Director",
+		ToPhone: tharun, ToName: "Tharun Kumar", ToRole: "Project Manager",
+		Message: "What are you currently working on?", Status: "DELIVERED",
+	})
+
+	autoReceipts := svc.ensureWatchersFromTurn(ctx, bhuvi, nowLocal, "Ping me after their reply", nil)
+	if len(autoReceipts) != 2 {
+		t.Fatalf("expected 2 auto-watchers (Aswath & Tharun), got %#v", autoReceipts)
+	}
+	if !tStore.HasPendingWatchers() {
+		t.Fatalf("expected HasPendingWatchers()=true")
+	}
+
+	// 2. Aswath replies -> deterministic trigger notifies Bhuvi immediately.
+	svc.triggerTeamWatchersOnReply(ctx, nil, aswath, "Currently working on the Ryskmen's phase 2 updates!", "Got it", nowLocal.Add(30*time.Minute))
+
+	bhuviHist, err := aStore.GetRecentHistory(ctx, bhuvi, 10)
+	if err != nil || len(bhuviHist) == 0 || !strings.Contains(bhuviHist[len(bhuviHist)-1].Content, "Reply from Aswath S") {
+		t.Fatalf("expected Bhuvi to receive deterministic watcher alert, got %#v err=%v", bhuviHist, err)
+	}
+
+	// 3. Vishal watcher with require_approval=true and forward_to="all" -> Vishal replies -> Bhuvi says "yes" -> broadcasts to team!
+	reqApp := true
+	wReceipts := svc.createWatchersForAction(ctx, bhuvi, nowLocal, AIAction{
+		Type:            "watch_team_reply",
+		TitleMatch:      "Vishal",
+		Title:           "Narayana Industries GMeet timing",
+		ForwardTo:       "all",
+		RequireApproval: &reqApp,
+	})
+	if len(wReceipts) != 1 || !strings.Contains(wReceipts[0], "Vishal Nayagam") {
+		t.Fatalf("expected Vishal watcher receipt, got %#v", wReceipts)
+	}
+
+	svc.triggerTeamWatchersOnReply(ctx, nil, vishal, "Confirmed Monday 4:00 PM IST.", "Noted", nowLocal.Add(10*time.Minute))
+	awaiting, err := tStore.GetLatestAwaitingApprovalWatcher(ctx, bhuvi, 0)
+	if err != nil || awaiting == nil || awaiting.Status != "AWAITING_APPROVAL" {
+		t.Fatalf("expected awaiting approval watcher, got %#v err=%v", awaiting, err)
+	}
+
+	reply, handled := svc.tryHandlePendingSendApproval(ctx, nil, bhuvi, "yess")
+	if !handled || !strings.Contains(reply, "Approved") {
+		t.Fatalf("expected 'yess' to approve watcher broadcast, got handled=%v reply=%q", handled, reply)
+	}
+
+	// 4. Retroactive check: Rohit already replied after outreach, then Bhuvi asks "Ping me when Rohit replies" -> caught immediately!
+	rohit := "919840532597"
+	_, _ = tStore.LeaveMessage(ctx, TeamMessage{
+		FromPhone: bhuvi, FromName: "Bhuvanesh H", FromRole: "Managing Director",
+		ToPhone: rohit, ToName: "Rohit L", ToRole: "Director of Technology",
+		Message: "AuditOne status?", Status: "DELIVERED",
+	})
+	_ = aStore.AppendChatTurn(ctx, rohit, "AuditOne build pushed and verified!", "Noted, Rohit.")
+
+	retro := svc.createWatchersForAction(ctx, bhuvi, nowLocal, AIAction{
+		Type:       "watch_team_reply",
+		TitleMatch: "Rohit",
+		Title:      "AuditOne status",
+	})
+	if len(retro) != 1 || !strings.Contains(retro[0], "Already replied (Rohit L") {
+		t.Fatalf("expected retroactive catch for Rohit reply, got %#v", retro)
+	}
+}

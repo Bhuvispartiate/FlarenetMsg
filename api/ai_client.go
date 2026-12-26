@@ -37,10 +37,12 @@ type AIAction struct {
 	NoteType     string `json:"note_type,omitempty"` // PROJECT | PERSON | DECISION | PREFERENCE | IDEA | RULE | FACT
 	Scope        string `json:"scope,omitempty"`     // company | personal
 	Tags         string `json:"tags,omitempty"`
-	Phone        string `json:"phone,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	Priority     string `json:"priority,omitempty"`
-	DeliverNow   *bool  `json:"deliver_now,omitempty"`
+	Phone           string `json:"phone,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	Priority        string `json:"priority,omitempty"`
+	DeliverNow      *bool  `json:"deliver_now,omitempty"`
+	ForwardTo       string `json:"forward_to,omitempty"`
+	RequireApproval *bool  `json:"require_approval,omitempty"`
 }
 
 type AIActionResponse struct {
@@ -75,6 +77,8 @@ type AIContextPayload struct {
 	UnreadTeamMessages   []TeamMessage
 	RecentTeamMessages   []TeamMessage
 	PartnerActivity      []PartnerTurnSummary
+	TeamLatestPulse      []PartnerTurnSummary
+	ActiveWatchers       []TeamWatcher
 	ChatDirectory        []ChatLabel
 	RecentInbox          []InboxMessage
 	PendingSends         []PendingSend
@@ -1025,7 +1029,11 @@ Flarenet Inter-Communication, Handoffs & Team Tasks:
   * Write "content" directly as a natural human WhatsApp message from WingMan (e.g. "Hey Tharun, Bhuvi and Vishal are asking for an update on Carl's project — how's it looking?"). Do NOT wrap it with robotic headers.
   * Set "deliver_now": true when the speaker asks to send/tell/ping/notify/message someone now (WingMan dispatches it on WhatsApp immediately).
   * Set "deliver_now": false when the speaker says "leave a message for X" or "tell X when they next message you".
-  * Multi-hop loops: When Partner A asks for an update that requires checking with Partner B (e.g. Vishal asking about Carl's work from Tharun), ping Partner B AND save a brief company/followup note (e.g. "[Handoff] Carl's project update requested by Vishal -> waiting on Tharun") so once Partner B replies, WingMan automatically closes the loop with Partner A + Bhuvi.
+- "watch_team_reply": Create a persistent reply watcher / callback trigger so WingMan AUTOMATICALLY pings the speaker (or forwards/queues approval) the instant a teammate replies ("title_match": "Aswath, Tharun" or "Vishal" or "all", "title": "short topic", "forward_to": "optional recipient or all", "require_approval": true|false, "minutes": optional nudge alert minutes if unanswered).
+  * ALWAYS emit "watch_team_reply" whenever asking a teammate for confirmation/updates OR whenever the speaker says "ping me when X replies", "let me know once X responds", or "after X confirms notify the team". NEVER just say "Standing by" without emitting "watch_team_reply"!
+  * Check <team_latest_pulse> and <recent_partner_activity> BEFORE answering status questions — if a partner already replied recently, state their exact reply immediately instead of saying they haven't replied!
+  * When a partner shares a project/work update (e.g., RyskMen Phase 2), immediately structure and save it to "scope": "company" memory ("add_note"/"update_note"), probe for missing deliverables/ETA/blockers if vague, and update any related task.
+- "cancel_team_watcher": Cancel an open reply watcher ("id": 12 or "title_match": "Aswath").
 - "assign_team_task": Assign a task/deliverable (and optional timed reminder) to a Flarenet teammate ("title_match": "teammate name or role", "title": "task title", "due_date": "optional YYYY-MM-DD", "local_time": "optional YYYY-MM-DD HH:MM") and notify them on WhatsApp.
 
 Scheduling & Personal Task Capabilities:
@@ -1044,8 +1052,10 @@ You MUST respond with valid JSON matching this schema:
     // Memory (OKF-structured):
     // {"type": "add_note", "scope": "company|personal", "note_type": "PROJECT|PERSON|DECISION|PREFERENCE|IDEA|RULE|FACT", "title": "Short Concept Title", "tags": "tag1, tag2", "content": "concise self-contained knowledge"}
     // {"type": "update_note", "scope": "company|personal", "id": 12, "title_match": "optional", "note_type": "optional", "title": "optional", "tags": "optional", "content": "updated full fact"}
-    // Team Inter-Communication & Task Handoffs:
+    // Team Inter-Communication, Watchers & Task Handoffs:
     // {"type": "leave_team_message", "title_match": "Aswath|Rohit|Vishal|Tharun|Bhuvanesh|all", "content": "message", "priority": "NORMAL|URGENT", "deliver_now": true}
+    // {"type": "watch_team_reply", "title_match": "Aswath, Tharun", "title": "topic", "forward_to": "optional all|name", "require_approval": false, "minutes": 120}
+    // {"type": "cancel_team_watcher", "id": 12, "title_match": "optional"}
     // {"type": "mark_team_messages_read"}
     // {"type": "assign_team_task", "title_match": "teammate name or role", "title": "task", "due_date": "optional YYYY-MM-DD", "local_time": "optional YYYY-MM-DD HH:MM"}
     // Create Schedule / Reminder / Task:
@@ -1138,6 +1148,31 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 				tm.ID, tm.Status, tm.FromName, tm.ToName, tm.CreatedAt.In(loc).Format("01-02 15:04"), tm.Message)
 		}
 		b.WriteString("</recent_team_comms>\n\n")
+	}
+
+	if !p.OmitState && len(p.ActiveWatchers) > 0 {
+		b.WriteString("<active_team_watchers>\n")
+		for _, w := range p.ActiveWatchers {
+			extra := ""
+			if w.ForwardTo != "" {
+				extra += " forward_to=" + w.ForwardTo
+			}
+			if w.ReplySnippet != "" {
+				extra += fmt.Sprintf(" reply=%q", w.ReplySnippet)
+			}
+			fmt.Fprintf(&b, "  - #watch-%d [%s] %s waiting on %s re %q (%s)%s\n",
+				w.ID, w.Status, w.RequesterName, w.TargetName, w.Topic, w.CreatedAt.In(loc).Format("01-02 15:04"), extra)
+		}
+		b.WriteString("</active_team_watchers>\n\n")
+	}
+
+	if !p.OmitState && len(p.TeamLatestPulse) > 0 {
+		b.WriteString("<team_latest_pulse>\n")
+		for _, pt := range p.TeamLatestPulse {
+			fmt.Fprintf(&b, "  - %s (%s) last messaged WingMan at %s: %q\n",
+				pt.PartnerName, pt.PartnerRole, pt.CreatedAt.In(loc).Format("01-02 15:04"), pt.Content)
+		}
+		b.WriteString("</team_latest_pulse>\n\n")
 	}
 
 	if !p.OmitState && len(p.PartnerActivity) > 0 {
