@@ -1226,6 +1226,7 @@ func (v *VStudyService) DispatchPendingEvents(ctx context.Context) int {
 			continue
 		}
 		_ = v.store.MarkEventNotified(ctx, ev.ID)
+		v.assistant.evaluateWorkflowTriggersForEvent(ctx, wm, []string{"VSTUDY_EVENT"}, primaryPhone, ev.EventType+" "+ev.Title+" "+ev.Body)
 		sent++
 	}
 	return sent

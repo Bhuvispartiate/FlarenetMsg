@@ -858,6 +858,13 @@ func main() {
 	}
 	assistant.SetTeam(teamStore)
 
+	workflowStore, err := NewWorkflowStore(im.db, im.isSQLite)
+	if err != nil {
+		fmt.Printf("[FATAL] Failed to initialize Workflow Store: %v\n", err)
+		os.Exit(1)
+	}
+	assistant.SetWorkflows(workflowStore)
+
 	mainMonitorEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("MAIN_ACCOUNT_MONITOR_ENABLED")), "true")
 	if mainMonitorEnabled {
 		if roName := strings.TrimSpace(os.Getenv("READONLY_INSTANCE_NAME")); roName != "" {

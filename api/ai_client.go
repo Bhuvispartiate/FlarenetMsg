@@ -43,12 +43,19 @@ type AIAction struct {
 	DeliverNow      *bool  `json:"deliver_now,omitempty"`
 	ForwardTo       string `json:"forward_to,omitempty"`
 	RequireApproval *bool  `json:"require_approval,omitempty"`
+	TriggerType     string `json:"trigger_type,omitempty"`  // TEAM_REPLY | ANY_MESSAGE | TIME | HYBRID | VSTUDY_EVENT
+	TriggerFilter   string `json:"trigger_filter,omitempty"`
+	Condition       string `json:"condition,omitempty"`
+	Goal            string `json:"goal,omitempty"`
+	ScheduleExpr    string `json:"schedule_expr,omitempty"` // "DAILY 09:00", "WEEKDAYS 18:00", "WEEKLY:FRI 18:00", "EVERY 120m"
+	MaxRuns         int    `json:"max_runs,omitempty"`
 }
 
 type AIActionResponse struct {
-	Reply          string     `json:"reply"`
-	Actions        []AIAction `json:"actions"`
-	SessionSummary string     `json:"session_summary,omitempty"`
+	Reply          string          `json:"reply"`
+	ToolCalls      []AgentToolCall `json:"tool_calls,omitempty"`
+	Actions        []AIAction      `json:"actions"`
+	SessionSummary string          `json:"session_summary,omitempty"`
 }
 
 type AIContextPayload struct {
@@ -59,6 +66,7 @@ type AIContextPayload struct {
 	SpeakerRole          string
 	IsOwner              bool
 	UserMessage          string
+	ToolObservations     string
 	CorrectiveNote       string
 	OmitState            bool
 	DeepReasoning        bool
@@ -79,6 +87,7 @@ type AIContextPayload struct {
 	PartnerActivity      []PartnerTurnSummary
 	TeamLatestPulse      []PartnerTurnSummary
 	ActiveWatchers       []TeamWatcher
+	ActiveWorkflows      []AgentWorkflow
 	ChatDirectory        []ChatLabel
 	RecentInbox          []InboxMessage
 	PendingSends         []PendingSend
@@ -985,8 +994,17 @@ func parseAIActionResponse(raw string) (*AIActionResponse, error) {
 parsedOK:
 	out.Reply = strings.TrimSpace(out.Reply)
 	out.SessionSummary = strings.TrimSpace(out.SessionSummary)
-	if out.Reply == "" {
-		out.Reply = "Done."
+	if out.Reply == "" && len(out.ToolCalls) == 0 {
+		keepEmpty := false
+		for _, a := range out.Actions {
+			if a.Type == "update_workflow" {
+				keepEmpty = true
+				break
+			}
+		}
+		if !keepEmpty {
+			out.Reply = "Done."
+		}
 	}
 	return &out, nil
 }
@@ -1036,6 +1054,27 @@ Flarenet Inter-Communication, Handoffs & Team Tasks:
 - "cancel_team_watcher": Cancel an open reply watcher ("id": 12 or "title_match": "Aswath").
 - "assign_team_task": Assign a task/deliverable (and optional timed reminder) to a Flarenet teammate ("title_match": "teammate name or role", "title": "task title", "due_date": "optional YYYY-MM-DD", "local_time": "optional YYYY-MM-DD HH:MM") and notify them on WhatsApp.
 
+Autonomous Programmable Workflows & Tool Loop (Self-Building Logic):
+- You can invent, compose, persist, and run ANY custom conditional workflow, escalation, aggregation, recurring audit, or VStudy/team automation without code changes!
+- If you need to verify exact facts, memory, schedules, team replies, VStudy data, or math BEFORE answering, emit "tool_calls":
+  * {"tool": "calculate", "query": "37k + 15k + 9k == 51k"} or "sum: 37k, 15k, 9k" — ALWAYS use for multi-number financial/math verification!
+  * {"tool": "search_memory", "query": "keywords", "scope": "company|personal|all"}
+  * {"tool": "inspect_team_state"} — live team messages, watchers, workflows, and latest reply per partner.
+  * {"tool": "inspect_schedules", "arg": "optional partner name"}
+  * {"tool": "inspect_vstudy", "query": "attendance|today|fees|curriculum|results|notices|od|transport"} (owner only)
+  * {"tool": "inspect_whatsapp_inbox", "query": "chat/topic"} (owner only)
+  (When returning "tool_calls", leave "reply": "" and "actions": [] so you observe the tool results next turn!)
+- "create_workflow": Build any persistent Event-Condition-Action rule:
+  * "title": short workflow name
+  * "trigger_type": "TEAM_REPLY" | "ANY_MESSAGE" | "TIME" | "HYBRID" (both reply & deadline timer) | "VSTUDY_EVENT"
+  * "trigger_filter": "*", partner names/phones (e.g. "Aswath,Tharun,Rohit,Vishal"), or keywords
+  * "condition": exact rule to evaluate before acting (e.g. "all 4 partners replied OR time >= 21:00")
+  * "goal": detailed autonomous action instructions when triggered (including multi-step coordination, synthesis, nudges, or reporting)
+  * "schedule_expr": optional "DAILY 09:00", "WEEKDAYS 18:00", "WEEKLY:FRI 18:00", "EVERY 120m", or "local_time"/"delay_minutes" for one-shot check
+  * "max_runs": optional cap (default 25 for recurring/event workflows)
+- "update_workflow" / "cancel_workflow": update state_json ("id", "content": "<json>", "status": "ACTIVE|PAUSED|COMPLETED|CANCELLED", "schedule_expr"/"local_time").
+- Inside autonomous workflow runs, use {"type": "notify_owner", "content": "..."} to message the workflow owner proactively.
+
 Scheduling & Personal Task Capabilities:
 - "add_task": deliverables/EOD work without a specific alert time ("item_type", "status", "due_date", "schedule_from", "schedule_to", "recurrence").
 - "create_schedule" / "create_reminder": timed events or alerts with "schedule_from", "schedule_to", "local_time", "item_type" (MEETING|REMINDER|HABIT|FOLLOWUP), "recurrence" (NONE|DAILY|WEEKDAYS|WEEKLY|MONTHLY), "urgent" (default false).
@@ -1046,9 +1085,18 @@ Owner-Only Capabilities (ONLY when Current Speaker is Bhuvanesh H / Managing Dir
 
 You MUST respond with valid JSON matching this schema:
 {
-  "reply": "string — natural WhatsApp message for the Current Speaker",
+  "reply": "string — natural WhatsApp message for the Current Speaker (leave empty when returning tool_calls)",
+  "tool_calls": [
+    // Optional: inspect live DB / calculate math BEFORE replying or acting:
+    // {"tool": "calculate|search_memory|inspect_team_state|inspect_schedules|inspect_vstudy|inspect_whatsapp_inbox", "query": "...", "arg": "...", "scope": "company|personal|all"}
+  ],
   "session_summary": "optional 1-3 sentence updated summary (omit if unchanged)",
   "actions": [
+    // Autonomous Programmable Workflows:
+    // {"type": "create_workflow", "title": "Name", "trigger_type": "TEAM_REPLY|ANY_MESSAGE|TIME|HYBRID|VSTUDY_EVENT", "trigger_filter": "Aswath,Tharun|*", "condition": "...", "goal": "...", "schedule_expr": "optional DAILY 09:00|EVERY 120m", "local_time": "optional YYYY-MM-DD HH:MM", "delay_minutes": 0, "max_runs": 25}
+    // {"type": "update_workflow", "id": 1, "content": "{\"done\":true}", "status": "ACTIVE|PAUSED|COMPLETED|CANCELLED", "schedule_expr": "optional"}
+    // {"type": "cancel_workflow", "id": 1, "title_match": "optional"}
+    // {"type": "notify_owner", "content": "message for workflow owner"}
     // Memory (OKF-structured):
     // {"type": "add_note", "scope": "company|personal", "note_type": "PROJECT|PERSON|DECISION|PREFERENCE|IDEA|RULE|FACT", "title": "Short Concept Title", "tags": "tag1, tag2", "content": "concise self-contained knowledge"}
     // {"type": "update_note", "scope": "company|personal", "id": 12, "title_match": "optional", "note_type": "optional", "title": "optional", "tags": "optional", "content": "updated full fact"}
@@ -1164,6 +1212,19 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 				w.ID, w.Status, w.RequesterName, w.TargetName, w.Topic, w.CreatedAt.In(loc).Format("01-02 15:04"), extra)
 		}
 		b.WriteString("</active_team_watchers>\n\n")
+	}
+
+	if !p.OmitState && len(p.ActiveWorkflows) > 0 {
+		b.WriteString("<active_agent_workflows>\n")
+		for _, wf := range p.ActiveWorkflows {
+			nextStr := ""
+			if wf.NextRunAt != nil {
+				nextStr = " next=" + wf.NextRunAt.In(loc).Format("01-02 15:04")
+			}
+			fmt.Fprintf(&b, "  - #wf-%d [%s|%s%s] %s — cond=%q goal=%q state=%s (runs=%d/%d)\n",
+				wf.ID, wf.TriggerType, wf.TriggerFilter, nextStr, wf.Name, wf.Condition, wf.Goal, wf.StateJSON, wf.RunCount, wf.MaxRuns)
+		}
+		b.WriteString("</active_agent_workflows>\n\n")
 	}
 
 	if !p.OmitState && len(p.TeamLatestPulse) > 0 {
@@ -1414,6 +1475,9 @@ func buildAssistantUserPrompt(p AIContextPayload, loc *time.Location) string {
 	}
 
 	fmt.Fprintf(&b, "\nNew User Message:\n%s\n", p.UserMessage)
+	if strings.TrimSpace(p.ToolObservations) != "" {
+		fmt.Fprintf(&b, "\n<tool_observations>\n%s\n</tool_observations>\n", strings.TrimSpace(p.ToolObservations))
+	}
 	if strings.TrimSpace(p.CorrectiveNote) != "" {
 		fmt.Fprintf(&b, "\nIMPORTANT CORRECTION:\n%s\n", p.CorrectiveNote)
 	}

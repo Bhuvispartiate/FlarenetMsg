@@ -229,13 +229,14 @@ type messageBatch struct {
 }
 
 type AssistantService struct {
-	cfg     AssistantConfig
-	store   *AssistantStore
-	ai      *AIClient
-	im      *InstanceManager
-	monitor *MonitorService
-	vstudy  *VStudyService
-	team    *TeamStore
+	cfg       AssistantConfig
+	store     *AssistantStore
+	ai        *AIClient
+	im        *InstanceManager
+	monitor   *MonitorService
+	vstudy    *VStudyService
+	team      *TeamStore
+	workflows *WorkflowStore
 
 	mu      sync.Mutex
 	batches map[string]*messageBatch
@@ -255,6 +256,10 @@ func (a *AssistantService) SetVStudy(v *VStudyService) {
 
 func (a *AssistantService) SetTeam(t *TeamStore) {
 	a.team = t
+}
+
+func (a *AssistantService) SetWorkflows(w *WorkflowStore) {
+	a.workflows = w
 }
 
 func NewAssistantService(im *InstanceManager, store *AssistantStore, cfg AssistantConfig) *AssistantService {
@@ -764,6 +769,11 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		speakerRole = "Partner"
 	}
 
+	var activeWorkflows []AgentWorkflow
+	if a.workflows != nil && !omitState {
+		activeWorkflows, _ = a.workflows.ListActiveWorkflows(ctx, phone, isOwner, 20)
+	}
+
 	mergedCompanyNotes := append(companyNotes, recalledCompanyNotes...)
 	payload := AIContextPayload{
 		NowLocal:             nowLocal.Format("2006-01-02 15:04:05 -07:00 (Monday)"),
@@ -792,6 +802,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		PartnerActivity:      partnerActivity,
 		TeamLatestPulse:      teamLatestPulse,
 		ActiveWatchers:       activeWatchers,
+		ActiveWorkflows:      activeWorkflows,
 		ChatDirectory:        chatDirectory,
 		RecentInbox:          recentInbox,
 		PendingSends:         pendingSends,
@@ -799,7 +810,7 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		SkillMarkdown:        a.loadSkillMarkdown(),
 		CustomPersona:        a.cfg.SystemPersona,
 	}
-	res, err := a.ai.Analyze(ctx, payload)
+	res, err := a.runAgentLoop(ctx, phone, isOwner, payload, 4)
 	if err != nil {
 		fmt.Printf("[AI] Analyze failed: %v\n", err)
 		_, _ = wm.SendTextMessage(phone, "⚠️ All configured AI providers hit rate limits or timed out. Please retry in a moment (offline commands like \"list my schedule\", \"find <topic>\", \"done #id\" still work instantly).")
@@ -810,16 +821,16 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 		if vctx := a.resolveVStudyQueryContext(ctx, res.Actions); vctx != "" {
 			payload.VStudyContext = vctx
 			payload.CorrectiveNote = "You now have the requested live-synced <vstudy_context>. Answer the user's question directly and accurately (and emit any needed schedule/reminder/task/note actions, without repeating query_vstudy)."
-			if followRes, followErr := a.ai.Analyze(ctx, payload); followErr == nil && followRes != nil {
+			if followRes, followErr := a.runAgentLoop(ctx, phone, isOwner, payload, 3); followErr == nil && followRes != nil {
 				res = followRes
 			}
 		}
 	}
 
 	if needsActionConsistencyRetry(userText, res) {
-		fmt.Printf("[AI] Reply claimed an action with empty actions[]; retrying once for %s\n", phone)
-		payload.CorrectiveNote = "Your previous JSON claimed you saved, scheduled, updated, or completed an item, but 'actions' was empty []. Return valid JSON with the required action objects populated in 'actions'."
-		if retryRes, retryErr := a.ai.Analyze(ctx, payload); retryErr == nil && retryRes != nil {
+		fmt.Printf("[AI] Reply claimed an action or future promise with empty actions[]; retrying once for %s\n", phone)
+		payload.CorrectiveNote = "Your previous JSON claimed you saved, scheduled, updated, completed an item, OR promised future monitoring/follow-up/notification, while 'actions' was empty []. You MUST emit concrete actions ('create_workflow', 'watch_team_reply', 'create_reminder', etc.) so your promise actually executes autonomously!"
+		if retryRes, retryErr := a.runAgentLoop(ctx, phone, isOwner, payload, 2); retryErr == nil && retryRes != nil {
 			res = retryRes
 		}
 	}
@@ -858,6 +869,12 @@ func (a *AssistantService) processTurn(wm *WhatsAppManager, phone, userText stri
 
 	// Deterministically fire any waiting team reply watchers targeting this speaker.
 	a.triggerTeamWatchersOnReply(ctx, wm, phone, userText, res.Reply, nowLocal)
+	// Evaluate any general-purpose AI-created workflows listening for team/incoming messages.
+	if isNonOwnerPartner(phone) {
+		a.evaluateWorkflowTriggersForEvent(ctx, wm, []string{"TEAM_REPLY", "HYBRID", "ANY_MESSAGE"}, phone, userText)
+	} else {
+		a.evaluateWorkflowTriggersForEvent(ctx, wm, []string{"ANY_MESSAGE"}, phone, userText)
+	}
 
 	if _, err := wm.SendTextMessage(phone, finalReply); err != nil {
 		fmt.Printf("[AI] Failed to send reply to %s: %v\n", phone, err)
@@ -892,6 +909,20 @@ func needsActionConsistencyRetry(userText string, res *AIActionResponse) bool {
 		"i've cancelled",
 		"i've canceled",
 		"i've noted",
+		// Promises of future monitoring/follow-up that MUST be backed by an executable watcher/workflow:
+		"standing by",
+		"i'll ping you",
+		"i will ping you",
+		"i'll notify you",
+		"i will notify you",
+		"i'll let you know",
+		"i'll follow up",
+		"i will follow up",
+		"i'll check back",
+		"i'll monitor",
+		"the moment he replies",
+		"the moment she replies",
+		"the moment they reply",
 	}
 	for _, p := range claimPhrases {
 		if strings.Contains(r, p) {
@@ -1710,6 +1741,56 @@ func (a *AssistantService) applyActionsWithContext(ctx context.Context, phone st
 					}
 				}
 			}
+
+		case "create_workflow":
+			if a.workflows != nil && (strings.TrimSpace(act.Goal) != "" || strings.TrimSpace(act.Content) != "") {
+				ownerName := "Bhuvanesh H"
+				if rm := ResolveTeamMember(phone); rm != nil {
+					ownerName = rm.Name
+				}
+				nextRun := computeNextWorkflowRun(act.ScheduleExpr, firstNonEmpty(act.LocalTime, act.RemindAt), act.DelayMinutes, nowLocal, a.cfg.Location)
+				wfName := firstNonEmpty(act.Title, act.TitleMatch, "Autonomous Workflow")
+				trigType := firstNonEmpty(act.TriggerType, act.Target)
+				if trigType == "" {
+					if nextRun != nil && firstNonEmpty(act.TitleMatch, act.TriggerFilter) == "" {
+						trigType = "TIME"
+					} else if nextRun != nil {
+						trigType = "HYBRID"
+					} else {
+						trigType = "TEAM_REPLY"
+					}
+				}
+				wfID, wErr := a.workflows.CreateWorkflow(ctx, AgentWorkflow{
+					OwnerPhone:    phone,
+					OwnerName:     ownerName,
+					Name:          wfName,
+					TriggerType:   trigType,
+					TriggerFilter: firstNonEmpty(act.TriggerFilter, act.TitleMatch, "*"),
+					Condition:     strings.TrimSpace(act.Condition),
+					Goal:          firstNonEmpty(act.Goal, act.Content),
+					ScheduleExpr:  strings.TrimSpace(act.ScheduleExpr),
+					NextRunAt:     nextRun,
+					MaxRuns:       act.MaxRuns,
+				})
+				if wErr == nil {
+					receipts = append(receipts, fmt.Sprintf("⚙️ _Created workflow *%s* (#wf-%d | %s)_", wfName, wfID, normalizeWorkflowTrigger(trigType)))
+				}
+			}
+
+		case "cancel_workflow", "pause_workflow", "complete_workflow":
+			if a.workflows != nil {
+				st := "CANCELLED"
+				if act.Type == "pause_workflow" {
+					st = "PAUSED"
+				} else if act.Type == "complete_workflow" {
+					st = "COMPLETED"
+				} else if strings.TrimSpace(act.Status) != "" {
+					st = act.Status
+				}
+				if cnt, err := a.workflows.UpdateWorkflowStatus(ctx, phone, act.ID, firstNonEmpty(act.TitleMatch, act.Title), st); err == nil && cnt > 0 {
+					receipts = append(receipts, fmt.Sprintf("✓ _Updated %d workflow(s) to %s_", cnt, st))
+				}
+			}
 		}
 	}
 	return receipts
@@ -1787,6 +1868,9 @@ func (a *AssistantService) schedulerTick(ctx context.Context) {
 	}
 	if a.team != nil && a.team.ShouldPollWatchers(now) {
 		a.checkTeamWatchers(ctx, now)
+	}
+	if a.workflows != nil && a.workflows.HasDueWorkflow(now) {
+		a.checkDueWorkflows(ctx, now)
 	}
 	a.maybeSendDailyBriefing(ctx, now)
 }
